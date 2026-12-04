@@ -1,0 +1,573 @@
+// sigil-seer-preempt の CLI 入口（ADR 0077 決定 5.1・決定 6 段 3）。
+// 判定と記録の核は seer.pipeline 等（effects none）に置き、本モジュールは引数解釈とファイル入出力の薄い層とする。
+//
+// 使い方（`sigil run --raw-argv --root . seer/cli.sigil main <コマンド> ...`、または `sigil build --raw-argv` の実行ファイル）:
+//   scope-check --scope <file> --kind <repo|host|address> --target <value>
+//   explore     --scope <file> --request <file> --case <file> --ledger <file> --actor <actor> --case-id <id> --commit-sha <sha> --summary <text> --timestamp <ts>
+//   reproduce   --scope <file> --case <file> --ledger <file> --actor <actor> --sandbox-id <id> --credential <mock:...> --reproduced <true|false> [--max-attempts <n>] [--max-elapsed-ms <ms>] [--max-output-bytes <bytes>] [--elapsed-ms <ms>] [--output-bytes <bytes>] --observed <text> --timestamp <ts>
+//   file-issue  --scope <file> --case <file> --issue <file> --ledger <file> --actor <actor> --timestamp <ts>
+//   propose-fix --case <file> --ledger <file> --actor <actor> --fixer-lineage <claude|gemini|codex|human> --branch <branch> --summary <text> --timestamp <ts>
+//   review      --case <file> --ledger <file> --actor <actor> --reviewer-lineage <claude|gemini|codex|human> --approved <true|false> --comment <text> --timestamp <ts>
+//   finalize-pr --case <file> --ledger <file> --actor <actor> --pr-title <title> --timestamp <ts>
+//   status      --case <file>
+//
+// 終了コード:
+//   0: 成功
+//   1: 規則違反・検証失敗による拒否（許可表外・依頼文不備・再現未確認・証拠欠如・同一系統承認・段飛ばし等）
+//   2: 引数不正・ファイル入出力エラー
+
+module seer.cli
+  targets server
+  trust none
+
+use seer.isolation.TrialLimits;
+use seer.isolation.new_limits;
+use seer.issue.max_issue_bytes;
+use seer.pipeline.PipelineError;
+use seer.pipeline.max_case_bytes;
+use seer.pipeline.parse_case;
+use seer.pipeline.parse_lineage;
+use seer.pipeline.pipeline_error_name;
+use seer.pipeline.serialize_case;
+use seer.pipeline.stage_name;
+use seer.pipeline.step_explore;
+use seer.pipeline.step_file_issue;
+use seer.pipeline.step_finalize_pr;
+use seer.pipeline.step_propose_fix;
+use seer.pipeline.step_reproduce;
+use seer.pipeline.step_review;
+use seer.request.max_request_bytes;
+use seer.scope.AuditScope;
+use seer.scope.is_target_allowed;
+use seer.scope.max_scope_bytes;
+use seer.scope.parse_scope;
+use seer.scope.parse_target_kind;
+use seer.workflow.Lineage;
+
+struct CliErr {
+  code: Int,
+  msg: String,
+}
+
+fn err1(msg: String) -> CliErr
+  intent "規則違反・検証失敗（終了コード 1）を作る"
+  requires none
+  ensures result.code == 1
+  effects none
+{
+  return CliErr { code: 1, msg: msg };
+}
+
+fn err2(msg: String) -> CliErr
+  intent "引数不正・入出力エラー（終了コード 2）を作る"
+  requires none
+  ensures result.code == 2
+  effects none
+{
+  return CliErr { code: 2, msg: msg };
+}
+
+fn map_pipe_err(e: &PipelineError) -> CliErr
+  intent "PipelineError を CliErr（終了コード 1）へ変換する"
+  requires none
+  ensures result.code == 1
+  effects none
+{
+  return err1(pipeline_error_name(&e));
+}
+
+fn max_ledger_file_bytes() -> Int
+  intent "追記専用記録ファイルの読み書き上限（1 MiB）"
+  requires none
+  ensures result == 1048576
+  effects none
+{
+  return 1048576;
+}
+
+fn find_flag(argv: &List<String>, flag: &String) -> Option<String>
+  intent "引数一覧から --flag の次の値を探す"
+  requires none
+  ensures none
+  effects none
+{
+  let mut i = 1;
+  while i + 1 < argv.len() {
+    let cur = argv.get(i).map(|v| v.clone()).unwrap_or("");
+    if cur == flag.clone() {
+      return argv.get(i + 1).map(|v| v.clone());
+    }
+    i = i + 2;
+  }
+  return None;
+}
+
+fn req_flag(argv: &List<String>, flag: &String, err_msg: String) -> Result<String, CliErr>
+  intent "必須フラグを取得する"
+  requires none
+  ensures none
+  effects none
+{
+  return find_flag(&argv, &flag).ok_or(err2(err_msg));
+}
+
+fn parse_bool_arg(s: &String) -> Option<Bool>
+  intent "文字列を真偽値へ変換する"
+  requires none
+  ensures none
+  effects none
+{
+  let v = s.clone();
+  if v == "true" {
+    return Some(true);
+  }
+  if v == "false" {
+    return Some(false);
+  }
+  return None;
+}
+
+fn parse_nat_arg(s: &String) -> Option<Int>
+  intent "非負整数文字列を Int へ変換する"
+  requires none
+  ensures none
+  effects none
+{
+  let b = s.as_bytes();
+  let n = b.byte_len();
+  if n == 0 || n > 12 {
+    return None;
+  }
+  let mut acc = 0;
+  let mut i = 0;
+  while i < n {
+    let c = b.get(i).unwrap_or(0);
+    if c < 48 || c > 57 {
+      return None;
+    }
+    acc = acc * 10 + (c - 48);
+    i = i + 1;
+  }
+  return Some(acc);
+}
+
+fn read_ledger_or_empty(path: &String, limit: Int) -> Result<Bytes, CliErr>
+  intent "追記専用記録を読み込む。ファイルが存在しない場合のみ空の Bytes を返し、それ以外の読み取り失敗はエラーを返す"
+  requires limit > 0
+  ensures none
+  effects fs.read
+{
+  return match fs.read_bytes(&Path.new(&path), limit) {
+    Ok(b) => Ok(b),
+    Err(e) => match e {
+      BinaryIoError.Io(io) => match io {
+        IoError.NotFound(_) => Ok(Bytes.new()),
+        _ => Err(err2("failed to read ledger")),
+      },
+      _ => Err(err2("failed to read ledger")),
+    },
+  };
+}
+
+fn commit_case_and_ledger(case_path: &String, prev_case: Option<Bytes>, next_case: &Bytes, ledger_path: &String, next_ledger: &Bytes) -> Result<Int, CliErr>
+  intent "ケースと追記専用記録を書き込む。記録の書き込みに失敗した場合はケースを元へ戻す"
+  requires none
+  ensures none
+  effects fs
+{
+  let cp = Path.new(&case_path);
+  let lp = Path.new(&ledger_path);
+  let _ = fs.write_bytes(&cp, &next_case, max_case_bytes()).map_err(|e| err2("failed to write case"))?;
+  match fs.write_bytes(&lp, &next_ledger, max_ledger_file_bytes()) {
+    Ok(_) => {
+      return Ok(0);
+    }
+    Err(_) => {
+      let _ = match prev_case {
+        Some(prev) => match fs.write_bytes(&cp, &prev, max_case_bytes()) {
+          Ok(_) => 0,
+          Err(_) => 1,
+        },
+        None => match fs.remove_file(&cp) {
+          Ok(_) => 0,
+          Err(_) => 1,
+        },
+      };
+      return Err(err2("failed to write ledger"));
+    }
+  }
+}
+
+fn cmd_scope_check(argv: &List<String>) -> Result<String, CliErr>
+  intent "許可表に対する対象の許可・拒否を判定する"
+  requires none
+  ensures none
+  effects fs.read
+{
+  let scope_path = req_flag(&argv, &"--scope", "missing --scope")?;
+  let kind_str = req_flag(&argv, &"--kind", "missing --kind")?;
+  let target = req_flag(&argv, &"--target", "missing --target")?;
+  let scope_bytes = fs.read_bytes(&Path.new(&scope_path), max_scope_bytes()).map_err(|e| err2("failed to read scope"))?;
+  let scope = parse_scope(&scope_bytes).map_err(|e| err1("invalid scope"))?;
+  let kind = parse_target_kind(&kind_str).ok_or(err2("invalid kind"))?;
+  if is_target_allowed(&scope, &kind, &target) {
+    return Ok("allow");
+  }
+  return Err(err1("deny"));
+}
+
+fn read_optional_case(path: &String, limit: Int) -> Result<Option<Bytes>, CliErr>
+  intent "既存ケースを読み込む。ファイルが存在しない場合のみ None を返し、それ以外の読み取り失敗はエラーを返す"
+  requires limit > 0
+  ensures none
+  effects fs.read
+{
+  return match fs.read_bytes(&Path.new(&path), limit) {
+    Ok(b) => Ok(Some(b)),
+    Err(e) => match e {
+      BinaryIoError.Io(io) => match io {
+        IoError.NotFound(_) => Ok(None),
+        _ => Err(err2("failed to read existing case")),
+      },
+      _ => Err(err2("failed to read existing case")),
+    },
+  };
+}
+
+fn ledger_lock_path(ledger_path: &String) -> String
+  intent "追記専用記録の排他ロック用ディレクトリ経路を作る"
+  requires none
+  ensures none
+  effects none
+{
+  let b = ledger_path.as_bytes().concat(&".lock".as_bytes());
+  return b.to_string_utf8().unwrap_or("");
+}
+
+fn acquire_ledger_lock(ledger_path: &String) -> Result<String, CliErr>
+  intent "追記専用記録の排他ロックを原子的に取得する"
+  requires none
+  ensures none
+  effects fs
+{
+  let lp = ledger_lock_path(&ledger_path);
+  let _ = fs.create_dir(&Path.new(&lp)).map_err(|e| match e {
+    IoError.AlreadyExists(_) => err2("ledger is locked"),
+    _ => err2("failed to acquire ledger lock"),
+  })?;
+  return Ok(lp);
+}
+
+fn release_ledger_lock(lock_path: &String) -> Int
+  intent "追記専用記録の排他ロックを解放する"
+  requires none
+  ensures none
+  effects fs
+{
+  return match fs.remove_dir(&Path.new(&lock_path)) {
+    Ok(_) => 0,
+    Err(_) => 1,
+  };
+}
+
+fn cmd_explore_locked(scope: &AuditScope, req_bytes: &Bytes, case_path: &String, ledger_path: &String, actor: String, case_id: String, commit_sha: String, summary: String, timestamp: String) -> Result<String, CliErr>
+  intent "排他ロック下で探索段の読み書きを実行する"
+  requires none
+  ensures none
+  effects fs
+{
+  let prev_case = read_optional_case(&case_path, max_case_bytes())?;
+  let ledger_bytes = read_ledger_or_empty(&ledger_path, max_ledger_file_bytes())?;
+  let out = step_explore(&scope, &req_bytes, &ledger_bytes, actor, case_id, commit_sha, summary, timestamp).map_err(|e| map_pipe_err(&e))?;
+  let case_json = serialize_case(&out.case_record);
+  let _ = commit_case_and_ledger(&case_path, prev_case, &case_json, &ledger_path, &out.ledger)?;
+  return Ok(stage_name(&out.case_record.stage));
+}
+
+fn cmd_explore(argv: &List<String>) -> Result<String, CliErr>
+  intent "探索段を実行しケースと記録を書き出す"
+  requires none
+  ensures none
+  effects fs
+{
+  let scope_path = req_flag(&argv, &"--scope", "missing --scope")?;
+  let req_path = req_flag(&argv, &"--request", "missing --request")?;
+  let case_path = req_flag(&argv, &"--case", "missing --case")?;
+  let ledger_path = req_flag(&argv, &"--ledger", "missing --ledger")?;
+  let actor = req_flag(&argv, &"--actor", "missing --actor")?;
+  let case_id = req_flag(&argv, &"--case-id", "missing --case-id")?;
+  let commit_sha = req_flag(&argv, &"--commit-sha", "missing --commit-sha")?;
+  let summary = req_flag(&argv, &"--summary", "missing --summary")?;
+  let timestamp = req_flag(&argv, &"--timestamp", "missing --timestamp")?;
+  let scope_bytes = fs.read_bytes(&Path.new(&scope_path), max_scope_bytes()).map_err(|e| err2("failed to read scope"))?;
+  let scope = parse_scope(&scope_bytes).map_err(|e| err1("invalid scope"))?;
+  let req_bytes = fs.read_bytes(&Path.new(&req_path), max_request_bytes()).map_err(|e| err2("failed to read request"))?;
+  let lock_path = acquire_ledger_lock(&ledger_path)?;
+  let res = cmd_explore_locked(&scope, &req_bytes, &case_path, &ledger_path, actor, case_id, commit_sha, summary, timestamp);
+  let _ = release_ledger_lock(&lock_path);
+  return res;
+}
+
+fn cmd_reproduce_locked(scope: &AuditScope, case_path: &String, ledger_path: &String, actor: String, sandbox_id: String, credential: String, limits: TrialLimits, reproduced: Bool, elapsed_ms: Int, output_bytes: Int, observed: String, timestamp: String) -> Result<String, CliErr>
+  intent "排他ロック下で再現段の読み書きを実行する"
+  requires none
+  ensures none
+  effects fs
+{
+  let case_bytes = fs.read_bytes(&Path.new(&case_path), max_case_bytes()).map_err(|e| err2("failed to read case"))?;
+  let c = parse_case(&case_bytes).map_err(|e| map_pipe_err(&e))?;
+  let ledger_bytes = read_ledger_or_empty(&ledger_path, max_ledger_file_bytes())?;
+  let out = step_reproduce(&scope, &c, &ledger_bytes, actor, sandbox_id, credential, limits, reproduced, elapsed_ms, output_bytes, observed, timestamp).map_err(|e| map_pipe_err(&e))?;
+  let case_json = serialize_case(&out.case_record);
+  let _ = commit_case_and_ledger(&case_path, Some(case_bytes), &case_json, &ledger_path, &out.ledger)?;
+  return Ok(stage_name(&out.case_record.stage));
+}
+
+fn cmd_reproduce(argv: &List<String>) -> Result<String, CliErr>
+  intent "再現段を隔離環境で実行しケースと記録を更新する"
+  requires none
+  ensures none
+  effects fs
+{
+  let scope_path = req_flag(&argv, &"--scope", "missing --scope")?;
+  let case_path = req_flag(&argv, &"--case", "missing --case")?;
+  let ledger_path = req_flag(&argv, &"--ledger", "missing --ledger")?;
+  let actor = req_flag(&argv, &"--actor", "missing --actor")?;
+  let sandbox_id = req_flag(&argv, &"--sandbox-id", "missing --sandbox-id")?;
+  let credential = req_flag(&argv, &"--credential", "missing --credential")?;
+  let repro_str = req_flag(&argv, &"--reproduced", "missing --reproduced")?;
+  let reproduced = parse_bool_arg(&repro_str).ok_or(err2("invalid --reproduced"))?;
+  let max_attempts_s = find_flag(&argv, &"--max-attempts").unwrap_or("10");
+  let max_elapsed_s = find_flag(&argv, &"--max-elapsed-ms").unwrap_or("60000");
+  let max_output_s = find_flag(&argv, &"--max-output-bytes").unwrap_or("1048576");
+  let elapsed_s = find_flag(&argv, &"--elapsed-ms").unwrap_or("100");
+  let output_s = find_flag(&argv, &"--output-bytes").unwrap_or("256");
+  let max_attempts = parse_nat_arg(&max_attempts_s).ok_or(err2("invalid --max-attempts"))?;
+  let max_elapsed = parse_nat_arg(&max_elapsed_s).ok_or(err2("invalid --max-elapsed-ms"))?;
+  let max_output = parse_nat_arg(&max_output_s).ok_or(err2("invalid --max-output-bytes"))?;
+  let elapsed_ms = parse_nat_arg(&elapsed_s).ok_or(err2("invalid --elapsed-ms"))?;
+  let output_bytes = parse_nat_arg(&output_s).ok_or(err2("invalid --output-bytes"))?;
+  let observed = req_flag(&argv, &"--observed", "missing --observed")?;
+  let timestamp = req_flag(&argv, &"--timestamp", "missing --timestamp")?;
+  let scope_bytes = fs.read_bytes(&Path.new(&scope_path), max_scope_bytes()).map_err(|e| err2("failed to read scope"))?;
+  let scope = parse_scope(&scope_bytes).map_err(|e| err1("invalid scope"))?;
+  let limits = new_limits(max_attempts, max_elapsed, max_output);
+  let lock_path = acquire_ledger_lock(&ledger_path)?;
+  let res = cmd_reproduce_locked(&scope, &case_path, &ledger_path, actor, sandbox_id, credential, limits, reproduced, elapsed_ms, output_bytes, observed, timestamp);
+  let _ = release_ledger_lock(&lock_path);
+  return res;
+}
+
+fn cmd_file_issue_locked(scope: &AuditScope, case_path: &String, issue_bytes: &Bytes, ledger_path: &String, actor: String, timestamp: String) -> Result<String, CliErr>
+  intent "排他ロック下で Issue 化段の読み書きを実行する"
+  requires none
+  ensures none
+  effects fs
+{
+  let case_bytes = fs.read_bytes(&Path.new(&case_path), max_case_bytes()).map_err(|e| err2("failed to read case"))?;
+  let c = parse_case(&case_bytes).map_err(|e| map_pipe_err(&e))?;
+  let ledger_bytes = read_ledger_or_empty(&ledger_path, max_ledger_file_bytes())?;
+  let out = step_file_issue(&scope, &c, &issue_bytes, &ledger_bytes, actor, timestamp).map_err(|e| map_pipe_err(&e))?;
+  let case_json = serialize_case(&out.case_record);
+  let _ = commit_case_and_ledger(&case_path, Some(case_bytes), &case_json, &ledger_path, &out.ledger)?;
+  return Ok(stage_name(&out.case_record.stage));
+}
+
+fn cmd_file_issue(argv: &List<String>) -> Result<String, CliErr>
+  intent "Issue 化段を実行しケースと記録を更新する"
+  requires none
+  ensures none
+  effects fs
+{
+  let scope_path = req_flag(&argv, &"--scope", "missing --scope")?;
+  let case_path = req_flag(&argv, &"--case", "missing --case")?;
+  let issue_path = req_flag(&argv, &"--issue", "missing --issue")?;
+  let ledger_path = req_flag(&argv, &"--ledger", "missing --ledger")?;
+  let actor = req_flag(&argv, &"--actor", "missing --actor")?;
+  let timestamp = req_flag(&argv, &"--timestamp", "missing --timestamp")?;
+  let scope_bytes = fs.read_bytes(&Path.new(&scope_path), max_scope_bytes()).map_err(|e| err2("failed to read scope"))?;
+  let scope = parse_scope(&scope_bytes).map_err(|e| err1("invalid scope"))?;
+  let issue_bytes = fs.read_bytes(&Path.new(&issue_path), max_issue_bytes()).map_err(|e| err2("failed to read issue"))?;
+  let lock_path = acquire_ledger_lock(&ledger_path)?;
+  let res = cmd_file_issue_locked(&scope, &case_path, &issue_bytes, &ledger_path, actor, timestamp);
+  let _ = release_ledger_lock(&lock_path);
+  return res;
+}
+
+fn cmd_propose_fix_locked(case_path: &String, ledger_path: &String, actor: String, fixer_lineage: &Lineage, branch: String, summary: String, timestamp: String) -> Result<String, CliErr>
+  intent "排他ロック下で修正案段の読み書きを実行する"
+  requires none
+  ensures none
+  effects fs
+{
+  let case_bytes = fs.read_bytes(&Path.new(&case_path), max_case_bytes()).map_err(|e| err2("failed to read case"))?;
+  let c = parse_case(&case_bytes).map_err(|e| map_pipe_err(&e))?;
+  let ledger_bytes = read_ledger_or_empty(&ledger_path, max_ledger_file_bytes())?;
+  let out = step_propose_fix(&c, &ledger_bytes, actor, &fixer_lineage, branch, summary, timestamp).map_err(|e| map_pipe_err(&e))?;
+  let case_json = serialize_case(&out.case_record);
+  let _ = commit_case_and_ledger(&case_path, Some(case_bytes), &case_json, &ledger_path, &out.ledger)?;
+  return Ok(stage_name(&out.case_record.stage));
+}
+
+fn cmd_propose_fix(argv: &List<String>) -> Result<String, CliErr>
+  intent "修正案段を実行しケースと記録を更新する"
+  requires none
+  ensures none
+  effects fs
+{
+  let case_path = req_flag(&argv, &"--case", "missing --case")?;
+  let ledger_path = req_flag(&argv, &"--ledger", "missing --ledger")?;
+  let actor = req_flag(&argv, &"--actor", "missing --actor")?;
+  let lin_str = req_flag(&argv, &"--fixer-lineage", "missing --fixer-lineage")?;
+  let fixer_lineage = parse_lineage(&lin_str).ok_or(err2("invalid --fixer-lineage"))?;
+  let branch = req_flag(&argv, &"--branch", "missing --branch")?;
+  let summary = req_flag(&argv, &"--summary", "missing --summary")?;
+  let timestamp = req_flag(&argv, &"--timestamp", "missing --timestamp")?;
+  let lock_path = acquire_ledger_lock(&ledger_path)?;
+  let res = cmd_propose_fix_locked(&case_path, &ledger_path, actor, &fixer_lineage, branch, summary, timestamp);
+  let _ = release_ledger_lock(&lock_path);
+  return res;
+}
+
+fn cmd_review_locked(case_path: &String, ledger_path: &String, actor: String, reviewer_lineage: &Lineage, approved: Bool, comment: String, timestamp: String) -> Result<String, CliErr>
+  intent "排他ロック下で別系統レビュー段の読み書きを実行する"
+  requires none
+  ensures none
+  effects fs
+{
+  let case_bytes = fs.read_bytes(&Path.new(&case_path), max_case_bytes()).map_err(|e| err2("failed to read case"))?;
+  let c = parse_case(&case_bytes).map_err(|e| map_pipe_err(&e))?;
+  let ledger_bytes = read_ledger_or_empty(&ledger_path, max_ledger_file_bytes())?;
+  let out = step_review(&c, &ledger_bytes, actor, &reviewer_lineage, approved, comment, timestamp).map_err(|e| map_pipe_err(&e))?;
+  let case_json = serialize_case(&out.case_record);
+  let _ = commit_case_and_ledger(&case_path, Some(case_bytes), &case_json, &ledger_path, &out.ledger)?;
+  return Ok(stage_name(&out.case_record.stage));
+}
+
+fn cmd_review(argv: &List<String>) -> Result<String, CliErr>
+  intent "別系統レビュー段を実行しケースと記録を更新する"
+  requires none
+  ensures none
+  effects fs
+{
+  let case_path = req_flag(&argv, &"--case", "missing --case")?;
+  let ledger_path = req_flag(&argv, &"--ledger", "missing --ledger")?;
+  let actor = req_flag(&argv, &"--actor", "missing --actor")?;
+  let lin_str = req_flag(&argv, &"--reviewer-lineage", "missing --reviewer-lineage")?;
+  let reviewer_lineage = parse_lineage(&lin_str).ok_or(err2("invalid --reviewer-lineage"))?;
+  let approved_str = req_flag(&argv, &"--approved", "missing --approved")?;
+  let approved = parse_bool_arg(&approved_str).ok_or(err2("invalid --approved"))?;
+  let comment = req_flag(&argv, &"--comment", "missing --comment")?;
+  let timestamp = req_flag(&argv, &"--timestamp", "missing --timestamp")?;
+  let lock_path = acquire_ledger_lock(&ledger_path)?;
+  let res = cmd_review_locked(&case_path, &ledger_path, actor, &reviewer_lineage, approved, comment, timestamp);
+  let _ = release_ledger_lock(&lock_path);
+  return res;
+}
+
+fn cmd_finalize_pr_locked(case_path: &String, ledger_path: &String, actor: String, pr_title: String, timestamp: String) -> Result<String, CliErr>
+  intent "排他ロック下で PR 確定段の読み書きを実行する"
+  requires none
+  ensures none
+  effects fs
+{
+  let case_bytes = fs.read_bytes(&Path.new(&case_path), max_case_bytes()).map_err(|e| err2("failed to read case"))?;
+  let c = parse_case(&case_bytes).map_err(|e| map_pipe_err(&e))?;
+  let ledger_bytes = read_ledger_or_empty(&ledger_path, max_ledger_file_bytes())?;
+  let out = step_finalize_pr(&c, &ledger_bytes, actor, pr_title, timestamp).map_err(|e| map_pipe_err(&e))?;
+  let case_json = serialize_case(&out.case_record);
+  let _ = commit_case_and_ledger(&case_path, Some(case_bytes), &case_json, &ledger_path, &out.ledger)?;
+  return Ok(stage_name(&out.case_record.stage));
+}
+
+fn cmd_finalize_pr(argv: &List<String>) -> Result<String, CliErr>
+  intent "PR 確定段を実行しケースと記録を更新する"
+  requires none
+  ensures none
+  effects fs
+{
+  let case_path = req_flag(&argv, &"--case", "missing --case")?;
+  let ledger_path = req_flag(&argv, &"--ledger", "missing --ledger")?;
+  let actor = req_flag(&argv, &"--actor", "missing --actor")?;
+  let pr_title = req_flag(&argv, &"--pr-title", "missing --pr-title")?;
+  let timestamp = req_flag(&argv, &"--timestamp", "missing --timestamp")?;
+  let lock_path = acquire_ledger_lock(&ledger_path)?;
+  let res = cmd_finalize_pr_locked(&case_path, &ledger_path, actor, pr_title, timestamp);
+  let _ = release_ledger_lock(&lock_path);
+  return res;
+}
+
+fn cmd_status(argv: &List<String>) -> Result<String, CliErr>
+  intent "ケースの現在の段を返す"
+  requires none
+  ensures none
+  effects fs.read
+{
+  let case_path = req_flag(&argv, &"--case", "missing --case")?;
+  let case_bytes = fs.read_bytes(&Path.new(&case_path), max_case_bytes()).map_err(|e| err2("failed to read case"))?;
+  let c = parse_case(&case_bytes).map_err(|e| map_pipe_err(&e))?;
+  return Ok(stage_name(&c.stage));
+}
+
+fn dispatch(argv: &List<String>) -> Result<String, CliErr>
+  intent "サブコマンドを振り分ける"
+  requires none
+  ensures none
+  effects fs
+{
+  let cmd = argv.get(0).map(|v| v.clone()).unwrap_or("");
+  if cmd == "scope-check" {
+    return cmd_scope_check(&argv);
+  }
+  if cmd == "explore" {
+    return cmd_explore(&argv);
+  }
+  if cmd == "reproduce" {
+    return cmd_reproduce(&argv);
+  }
+  if cmd == "file-issue" {
+    return cmd_file_issue(&argv);
+  }
+  if cmd == "propose-fix" {
+    return cmd_propose_fix(&argv);
+  }
+  if cmd == "review" {
+    return cmd_review(&argv);
+  }
+  if cmd == "finalize-pr" {
+    return cmd_finalize_pr(&argv);
+  }
+  if cmd == "status" {
+    return cmd_status(&argv);
+  }
+  return Err(err2("usage: seer-preempt <scope-check|explore|reproduce|file-issue|propose-fix|review|finalize-pr|status> ..."));
+}
+
+pub fn run(argv: &List<String>) -> Int
+  intent "サブコマンドを実行して出力し終了コード（0・1・2）を返す"
+  requires none
+  ensures result >= 0 && result <= 2
+  effects console, fs
+{
+  match dispatch(&argv) {
+    Ok(out) => {
+      console.log(&out);
+      return 0;
+    }
+    Err(e) => {
+      console.err(&e.msg);
+      return e.code;
+    }
+  }
+}
+
+pub fn main() -> Int
+  intent "CLI 入口（--raw-argv）"
+  requires none
+  ensures none
+  effects console, env, fs, process
+{
+  let code = run(&env.args());
+  process.exit(code);
+  return code;
+}
