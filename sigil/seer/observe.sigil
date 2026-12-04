@@ -1,0 +1,1078 @@
+// 他部品との連携（ADR 0077 決定 4・決定 6 段 4、ADR 0067 決定 2・3）。
+// 入出力を持たない純粋な核（effects none）。
+//
+// 提供する契約:
+//   1. argus-observe 契約（ADR 0067 決定 2）の NDJSON ログ出力（1 行 64 KiB 上限、超過時は切り詰め＋truncated=true）
+//   2. argus-observe 契約（ADR 0067 決定 3）の NDJSON メトリクス出力（部品接頭辞 seer_preempt_、component 正規化、ラベル上限 10、高カーディナリティ値排除）
+//   3. 弱点パターンの argus-observe への引き渡し（再現済み＋Issue 検証済みの問題のみ。未再現は拒否）
+//   4. orchestra への読み取り専用の状態表示用 JSON 出力（チーム状態・各段件数・発見状況件数）
+//
+// 非出力契約:
+//   資格情報・秘密情報（secret / token / password / api_key / private_key / Bearer / ghp_ / sk- / AKIA / -----BEGIN / mock: 等）は
+//   ログ・メトリクス・弱点パターン・orchestra 状態出力のいずれにも一切出さない。
+
+module seer.observe
+  targets server
+  trust none
+
+use seer.jsonutil.append_bytes;
+use seer.jsonutil.append_json_string;
+use seer.jsonutil.append_nat;
+use seer.jsonutil.append_str;
+use seer.jsonutil.int_field;
+use seer.jsonutil.keys_exactly;
+use seer.jsonutil.object_fields;
+use seer.jsonutil.parse_json;
+use seer.jsonutil.str_field;
+use seer.ledger.max_ledger_line_bytes;
+use seer.ledger.verify_ledger;
+use seer.pipeline.CaseRecord;
+use seer.workflow.Stage;
+
+pub fn component_name() -> String
+  intent "出力元部品名（ADR 0077 決定 4・ADR 0067 決定 2・3）"
+  requires none
+  ensures result == "sigil-seer-preempt"
+  effects none
+{
+  return "sigil-seer-preempt";
+}
+
+pub fn max_log_line_bytes() -> Int
+  intent "argus-observe ログ 1 行の最大バイト数（64 KiB、ADR 0067 決定 2.1）"
+  requires none
+  ensures result == 65536
+  effects none
+{
+  return 65536;
+}
+
+pub fn max_metric_labels() -> Int
+  intent "メトリクス 1 サンプルの最大ラベル数（ADR 0067 決定 3.3）"
+  requires none
+  ensures result == 10
+  effects none
+{
+  return 10;
+}
+
+pub enum ObserveError {
+  InvalidTimestamp,
+  InvalidLevel,
+  InvalidMetricName,
+  TooManyLabels,
+  CorruptedLedger,
+  NotReproduced,
+  InvalidHint,
+  InvalidLabel,
+}
+
+pub fn observe_error_code(e: &ObserveError) -> Int
+  intent "連携エラーの番号（1〜8）"
+  requires none
+  ensures 1 <= result && result <= 8
+  effects none
+{
+  return match e {
+    ObserveError.InvalidTimestamp => 1,
+    ObserveError.InvalidLevel => 2,
+    ObserveError.InvalidMetricName => 3,
+    ObserveError.TooManyLabels => 4,
+    ObserveError.CorruptedLedger => 5,
+    ObserveError.NotReproduced => 6,
+    ObserveError.InvalidHint => 7,
+    ObserveError.InvalidLabel => 8,
+  };
+}
+
+pub fn observe_error_name(e: &ObserveError) -> String
+  intent "連携エラーの固定識別名"
+  requires none
+  ensures none
+  effects none
+{
+  return match e {
+    ObserveError.InvalidTimestamp => "invalid_timestamp",
+    ObserveError.InvalidLevel => "invalid_level",
+    ObserveError.InvalidMetricName => "invalid_metric_name",
+    ObserveError.TooManyLabels => "too_many_labels",
+    ObserveError.CorruptedLedger => "corrupted_ledger",
+    ObserveError.NotReproduced => "not_reproduced",
+    ObserveError.InvalidHint => "invalid_hint",
+    ObserveError.InvalidLabel => "invalid_label",
+  };
+}
+
+fn is_digit(c: Int) -> Bool
+  intent "ASCII 数字か"
+  requires none
+  ensures none
+  effects none
+{
+  return c >= 48 && c <= 57;
+}
+
+fn to_lower_ascii(c: Int) -> Int
+  intent "ASCII 大文字を小文字へ変換する"
+  requires none
+  ensures none
+  effects none
+{
+  if c >= 65 && c <= 90 {
+    return c + 32;
+  }
+  return c;
+}
+
+fn parse_2digits(b: &Bytes, pos: Int) -> Int
+  intent "2 桁の ASCII 数字を整数へ変換する"
+  requires pos >= 0
+  ensures none
+  effects none
+{
+  let d1 = b.get(pos).unwrap_or(48) - 48;
+  let d2 = b.get(pos + 1).unwrap_or(48) - 48;
+  return d1 * 10 + d2;
+}
+
+fn days_in_month(year: Int, month: Int) -> Int
+  intent "指定した年・月の日数（閏年対応）を返す"
+  requires none
+  ensures none
+  effects none
+{
+  if month == 1 || month == 3 || month == 5 || month == 7 || month == 8 || month == 10 || month == 12 {
+    return 31;
+  }
+  if month == 4 || month == 6 || month == 9 || month == 11 {
+    return 30;
+  }
+  if month == 2 {
+    let leap = (year % 4 == 0 && year % 100 != 0) || year % 400 == 0;
+    return match leap {
+      true => 29,
+      false => 28,
+    };
+  }
+  return 0;
+}
+
+pub fn is_rfc3339_utc(s: &String) -> Bool
+  intent "UTC の RFC 3339 タイムスタンプ（YYYY-MM-DDTHH:MM:SS[.frac]Z、年月日・時分秒の範囲を含む）か"
+  requires none
+  ensures none
+  effects none
+{
+  let b = s.as_bytes();
+  let n = b.byte_len();
+  if n < 20 || n > 32 {
+    return false;
+  }
+  if b.get(n - 1).unwrap_or(0) != 90 {
+    return false;
+  }
+  if b.get(4).unwrap_or(0) != 45 || b.get(7).unwrap_or(0) != 45 {
+    return false;
+  }
+  if b.get(10).unwrap_or(0) != 84 {
+    return false;
+  }
+  if b.get(13).unwrap_or(0) != 58 || b.get(16).unwrap_or(0) != 58 {
+    return false;
+  }
+  if !is_digit(b.get(0).unwrap_or(0)) || !is_digit(b.get(1).unwrap_or(0)) || !is_digit(b.get(2).unwrap_or(0)) || !is_digit(b.get(3).unwrap_or(0)) {
+    return false;
+  }
+  if !is_digit(b.get(5).unwrap_or(0)) || !is_digit(b.get(6).unwrap_or(0)) {
+    return false;
+  }
+  if !is_digit(b.get(8).unwrap_or(0)) || !is_digit(b.get(9).unwrap_or(0)) {
+    return false;
+  }
+  if !is_digit(b.get(11).unwrap_or(0)) || !is_digit(b.get(12).unwrap_or(0)) {
+    return false;
+  }
+  if !is_digit(b.get(14).unwrap_or(0)) || !is_digit(b.get(15).unwrap_or(0)) {
+    return false;
+  }
+  if !is_digit(b.get(17).unwrap_or(0)) || !is_digit(b.get(18).unwrap_or(0)) {
+    return false;
+  }
+  let year = parse_2digits(&b, 0) * 100 + parse_2digits(&b, 2);
+  let month = parse_2digits(&b, 5);
+  let day = parse_2digits(&b, 8);
+  let hour = parse_2digits(&b, 11);
+  let minute = parse_2digits(&b, 14);
+  let second = parse_2digits(&b, 17);
+  if month < 1 || month > 12 {
+    return false;
+  }
+  let max_day = days_in_month(year, month);
+  if day < 1 || day > max_day {
+    return false;
+  }
+  if hour < 0 || hour > 23 {
+    return false;
+  }
+  if minute < 0 || minute > 59 {
+    return false;
+  }
+  if second < 0 || second > 59 {
+    return false;
+  }
+  if n == 20 {
+    return true;
+  }
+  if b.get(19).unwrap_or(0) != 46 || n < 22 {
+    return false;
+  }
+  let mut i = 20;
+  while i < n - 1 {
+    if !is_digit(b.get(i).unwrap_or(0)) {
+      return false;
+    }
+    i = i + 1;
+  }
+  return true;
+}
+
+fn contains_ci(haystack: &Bytes, needle: &String) -> Bool
+  intent "haystack 内に ASCII 大文字小文字を区別せず needle が含まれるか"
+  requires none
+  ensures none
+  effects none
+{
+  let nb = needle.as_bytes();
+  let hlen = haystack.byte_len();
+  let nlen = nb.byte_len();
+  if nlen == 0 || nlen > hlen {
+    return false;
+  }
+  let mut i = 0;
+  while i <= hlen - nlen {
+    let mut j = 0;
+    let mut matched = true;
+    while j < nlen {
+      let hc = to_lower_ascii(haystack.get(i + j).unwrap_or(0));
+      let nc = to_lower_ascii(nb.get(j).unwrap_or(0));
+      if hc != nc {
+        matched = false;
+        j = nlen;
+      } else {
+        j = j + 1;
+      }
+    }
+    if matched {
+      return true;
+    }
+    i = i + 1;
+  }
+  return false;
+}
+
+pub fn contains_secret(s: &String) -> Bool
+  intent "文字列に秘密情報・資格情報の兆候が含まれるか"
+  requires none
+  ensures none
+  effects none
+{
+  let b = s.as_bytes();
+  if contains_ci(&b, &"secret") {
+    return true;
+  }
+  if contains_ci(&b, &"token") {
+    return true;
+  }
+  if contains_ci(&b, &"password") {
+    return true;
+  }
+  if contains_ci(&b, &"passwd") {
+    return true;
+  }
+  if contains_ci(&b, &"api_key") {
+    return true;
+  }
+  if contains_ci(&b, &"apikey") {
+    return true;
+  }
+  if contains_ci(&b, &"private_key") {
+    return true;
+  }
+  if contains_ci(&b, &"bearer ") {
+    return true;
+  }
+  if contains_ci(&b, &"authorization:") {
+    return true;
+  }
+  if contains_ci(&b, &"ghp_") {
+    return true;
+  }
+  if contains_ci(&b, &"gho_") {
+    return true;
+  }
+  if contains_ci(&b, &"github_pat_") {
+    return true;
+  }
+  if contains_ci(&b, &"sk-") {
+    return true;
+  }
+  if contains_ci(&b, &"akia") {
+    return true;
+  }
+  if contains_ci(&b, &"-----begin") {
+    return true;
+  }
+  if contains_ci(&b, &"mock:") {
+    return true;
+  }
+  return false;
+}
+
+fn utf8_char_len(lead: Int) -> Int
+  intent "UTF-8 先頭バイトから文字のバイト長（1〜4）を返す"
+  requires none
+  ensures 1 <= result && result <= 4
+  effects none
+{
+  if lead < 128 {
+    return 1;
+  }
+  if lead >= 192 && lead <= 223 {
+    return 2;
+  }
+  if lead >= 224 && lead <= 239 {
+    return 3;
+  }
+  if lead >= 240 && lead <= 247 {
+    return 4;
+  }
+  return 1;
+}
+
+pub fn sanitize_single_line(s: &String, max_bytes: Int) -> String
+  intent "秘密情報を伏せ、改行・制御文字を空白へ置換し、UTF-8 文字境界を保ったまま上限バイト数以内へ整える"
+  requires max_bytes > 0
+  ensures none
+  effects none
+{
+  if contains_secret(&s) {
+    return "[REDACTED]";
+  }
+  let b = s.as_bytes();
+  let n = b.byte_len();
+  let mut out = Bytes.new();
+  let mut i = 0;
+  while i < n {
+    let c = b.get(i).unwrap_or(0);
+    let clen = utf8_char_len(c);
+    if out.byte_len() + clen > max_bytes || i + clen > n {
+      i = n;
+    } else if clen == 1 {
+      if c == 10 || c == 13 || c == 9 {
+        out.push(32);
+      } else if c < 32 || c == 127 {
+        out.push(63);
+      } else {
+        out.push(c);
+      }
+      i = i + 1;
+    } else {
+      let mut k = 0;
+      while k < clen {
+        out.push(b.get(i + k).unwrap_or(0));
+        k = k + 1;
+      }
+      i = i + clen;
+    }
+  }
+  let res = out.to_string_utf8().unwrap_or("[REDACTED]");
+  if contains_secret(&res) {
+    return "[REDACTED]";
+  }
+  return res;
+}
+
+pub fn is_valid_level(level: &String) -> Bool
+  intent "ADR 0067 決定 2.2 の 5 段階ログ水準か"
+  requires none
+  ensures none
+  effects none
+{
+  let v = level.clone();
+  return v == "DEBUG" || v == "INFO" || v == "WARN" || v == "ERROR" || v == "FATAL";
+}
+
+pub fn norm_action(a: &String) -> String
+  intent "メトリクスラベル用の操作種別（有限集合のみ。高カーディナリティ値を排除する）"
+  requires none
+  ensures none
+  effects none
+{
+  let v = a.clone();
+  if v == "explore" || v == "reproduce" || v == "file_issue" || v == "propose_fix" || v == "review" || v == "finalize_pr" || v == "scope_check" {
+    return v;
+  }
+  return "other";
+}
+
+pub fn norm_outcome(o: &String) -> String
+  intent "メトリクスラベル用の成否（有限集合のみ）"
+  requires none
+  ensures none
+  effects none
+{
+  let v = o.clone();
+  if v == "allow" || v == "deny" {
+    return v;
+  }
+  return "other";
+}
+
+pub fn norm_stage(s: &String) -> String
+  intent "メトリクスラベル用の段名（有限集合のみ）"
+  requires none
+  ensures none
+  effects none
+{
+  let v = s.clone();
+  if v == "explore" || v == "reproduce" || v == "issue_filed" || v == "fix_proposed" || v == "reviewed" || v == "pr_ready" {
+    return v;
+  }
+  return "other";
+}
+
+pub fn norm_severity(s: &String) -> String
+  intent "メトリクス・弱点パターン用の深刻度（有限集合のみ）"
+  requires none
+  ensures none
+  effects none
+{
+  let v = s.clone();
+  if v == "low" || v == "medium" || v == "high" || v == "critical" {
+    return v;
+  }
+  return "unknown";
+}
+
+pub fn norm_pattern_kind(k: &String) -> String
+  intent "弱点パターンの類型（有限集合のみ。高カーディナリティ値を排除する）"
+  requires none
+  ensures none
+  effects none
+{
+  let v = k.clone();
+  if v == "bounds_error" || v == "auth_bypass" || v == "injection" || v == "resource_exhaustion" || v == "info_disclosure" || v == "logic_error" {
+    return v;
+  }
+  return "other";
+}
+
+fn is_valid_seer_metric_name(name: &String) -> Bool
+  intent "seer_preempt_ で始まる秘密を含まないスネークケースのメトリクス名か（ADR 0077 決定 4・ADR 0067 決定 3.3）"
+  requires none
+  ensures none
+  effects none
+{
+  if contains_secret(&name) {
+    return false;
+  }
+  let b = name.as_bytes();
+  let n = b.byte_len();
+  let prefix = "seer_preempt_".as_bytes();
+  let plen = prefix.byte_len();
+  if n <= plen || n > 128 {
+    return false;
+  }
+  let mut i = 0;
+  while i < plen {
+    if b.get(i).unwrap_or(0) != prefix.get(i).unwrap_or(0) {
+      return false;
+    }
+    i = i + 1;
+  }
+  while i < n {
+    let c = b.get(i).unwrap_or(0);
+    let ok_char = (c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c == 95;
+    if !ok_char {
+      return false;
+    }
+    i = i + 1;
+  }
+  return true;
+}
+
+fn render_log_json(ts: &String, level: &String, msg: &String, action: &String, outcome: &String, stage: &String, truncated: Bool) -> Bytes
+  intent "NDJSON ログ 1 行（キー辞書順・空白なし・末尾 LF）を構築する"
+  requires none
+  ensures none
+  effects none
+{
+  let mut out = Bytes.new();
+  let _ = append_str(&mut out, &"{\"component\":");
+  let _ = append_json_string(&mut out, &component_name());
+  let _ = append_str(&mut out, &",\"fields\":{\"action\":");
+  let _ = append_json_string(&mut out, &norm_action(&action));
+  let _ = append_str(&mut out, &",\"outcome\":");
+  let _ = append_json_string(&mut out, &norm_outcome(&outcome));
+  let _ = append_str(&mut out, &",\"stage\":");
+  let _ = append_json_string(&mut out, &norm_stage(&stage));
+  let _ = append_str(&mut out, &"},\"level\":");
+  let _ = append_json_string(&mut out, &level);
+  let _ = append_str(&mut out, &",\"msg\":");
+  let _ = append_json_string(&mut out, &msg);
+  if truncated {
+    let _ = append_str(&mut out, &",\"truncated\":true");
+  }
+  let _ = append_str(&mut out, &",\"ts\":");
+  let _ = append_json_string(&mut out, &ts);
+  let _ = append_str(&mut out, &"}\n");
+  return out;
+}
+
+pub fn encode_log_line(ts: &String, level: &String, msg: &String, action: &String, outcome: &String, stage: &String) -> Result<Bytes, ObserveError>
+  intent "ADR 0067 決定 2 に沿った NDJSON ログ 1 行を生成する（秘密非出力・64 KiB 上限切り詰め）"
+  requires none
+  ensures none
+  effects none
+{
+  if !is_rfc3339_utc(&ts) {
+    return Err(ObserveError.InvalidTimestamp);
+  }
+  if !is_valid_level(&level) {
+    return Err(ObserveError.InvalidLevel);
+  }
+  let clean_msg = sanitize_single_line(&msg, max_log_line_bytes());
+  let full = render_log_json(&ts, &level, &clean_msg, &action, &outcome, &stage, false);
+  if full.byte_len() <= max_log_line_bytes() {
+    return Ok(full);
+  }
+  // 64 KiB 超過時は末尾を切り詰め、truncated=true を付与して上限以内へ収める
+  let mut budget = 60000;
+  while budget > 64 {
+    let short_msg = sanitize_single_line(&clean_msg, budget);
+    let cand = render_log_json(&ts, &level, &short_msg, &action, &outcome, &stage, true);
+    if cand.byte_len() <= max_log_line_bytes() {
+      return Ok(cand);
+    }
+    budget = budget / 2;
+  }
+  let tiny = sanitize_single_line(&clean_msg, 64);
+  return Ok(render_log_json(&ts, &level, &tiny, &action, &outcome, &stage, true));
+}
+
+fn normalize_metric_label_value(key: &String, val: &String) -> Result<String, ObserveError>
+  intent "許可されたメトリクスラベルキーのみを通し、秘密を含む入力を拒否し、値を有限語彙へ正規化する"
+  requires none
+  ensures none
+  effects none
+{
+  if contains_secret(&key) || contains_secret(&val) {
+    return Err(ObserveError.InvalidLabel);
+  }
+  let k = key.clone();
+  if k == "action" {
+    return Ok(norm_action(&val));
+  }
+  if k == "outcome" {
+    return Ok(norm_outcome(&val));
+  }
+  if k == "stage" {
+    return Ok(norm_stage(&val));
+  }
+  if k == "severity" {
+    return Ok(norm_severity(&val));
+  }
+  if k == "pattern_kind" {
+    return Ok(norm_pattern_kind(&val));
+  }
+  return Err(ObserveError.InvalidLabel);
+}
+
+pub fn encode_metric_line(ts: &String, name: &String, metric_type: &String, value: Int, label_keys: &List<String>, label_vals: &List<String>) -> Result<Bytes, ObserveError>
+  intent "ADR 0067 決定 3 に沿った NDJSON メトリクス 1 行を生成する（component 正規化・ラベル上限 10・許可ラベル検証・有限語彙正規化・秘密拒否）"
+  requires value >= 0
+  ensures none
+  effects none
+{
+  if !is_rfc3339_utc(&ts) {
+    return Err(ObserveError.InvalidTimestamp);
+  }
+  if !is_valid_seer_metric_name(&name) {
+    return Err(ObserveError.InvalidMetricName);
+  }
+  let mtype = metric_type.clone();
+  if mtype != "counter" && mtype != "gauge" && mtype != "histogram" {
+    return Err(ObserveError.InvalidMetricName);
+  }
+  if label_keys.len() != label_vals.len() {
+    return Err(ObserveError.TooManyLabels);
+  }
+  // component ラベルを必ず含めるため、ユーザー定義ラベル（component 除く）は最大 9 個
+  let mut extra = 0;
+  let mut i = 0;
+  while i < label_keys.len() {
+    let k = label_keys.get(i).map(|s| s.clone()).unwrap_or("");
+    if k != "component" {
+      extra = extra + 1;
+    }
+    i = i + 1;
+  }
+  if extra + 1 > max_metric_labels() {
+    return Err(ObserveError.TooManyLabels);
+  }
+  let mut out = Bytes.new();
+  let _ = append_str(&mut out, &"{\"component\":");
+  let _ = append_json_string(&mut out, &component_name());
+  let _ = append_str(&mut out, &",\"labels\":{\"component\":");
+  let _ = append_json_string(&mut out, &component_name());
+  let mut j = 0;
+  while j < label_keys.len() {
+    let k = label_keys.get(j).map(|s| s.clone()).unwrap_or("");
+    let v = label_vals.get(j).map(|s| s.clone()).unwrap_or("");
+    if k != "component" {
+      let safe_v = normalize_metric_label_value(&k, &v)?;
+      let _ = append_str(&mut out, &",");
+      let _ = append_json_string(&mut out, &k);
+      let _ = append_str(&mut out, &":");
+      let _ = append_json_string(&mut out, &safe_v);
+    }
+    j = j + 1;
+  }
+  let _ = append_str(&mut out, &"},\"name\":");
+  let _ = append_json_string(&mut out, &name);
+  let _ = append_str(&mut out, &",\"ts\":");
+  let _ = append_json_string(&mut out, &ts);
+  let _ = append_str(&mut out, &",\"type\":");
+  let _ = append_json_string(&mut out, &mtype);
+  let _ = append_str(&mut out, &",\"value\":");
+  let _ = append_nat(&mut out, value);
+  let _ = append_str(&mut out, &"}\n");
+  return Ok(out);
+}
+
+fn action_to_stage_hint(action: &String) -> String
+  intent "操作名から対応する段名を返す"
+  requires none
+  ensures none
+  effects none
+{
+  let a = norm_action(&action);
+  if a == "explore" {
+    return "explore";
+  }
+  if a == "reproduce" {
+    return "reproduce";
+  }
+  if a == "file_issue" {
+    return "issue_filed";
+  }
+  if a == "propose_fix" {
+    return "fix_proposed";
+  }
+  if a == "review" {
+    return "reviewed";
+  }
+  if a == "finalize_pr" {
+    return "pr_ready";
+  }
+  return "other";
+}
+
+struct ParsedLedgerRow {
+  action: String,
+  outcome: String,
+  reason: String,
+  timestamp: String,
+}
+
+fn parse_ledger_row(line: &Bytes) -> Result<ParsedLedgerRow, ObserveError>
+  intent "検証済み ledger の 1 行から連携に必要な項目だけを取り出す"
+  requires none
+  ensures none
+  effects none
+{
+  let v = parse_json(&line, max_ledger_line_bytes()).map_err(|e| ObserveError.CorruptedLedger)?;
+  let fields = object_fields(&v, v.root()).ok_or(ObserveError.CorruptedLedger)?;
+  if !keys_exactly(&fields, &"seq,timestamp,actor,action,target,outcome,reason") {
+    return Err(ObserveError.CorruptedLedger);
+  }
+  let _ = int_field(&v, &fields, &"seq").ok_or(ObserveError.CorruptedLedger)?;
+  let ts = str_field(&v, &fields, &"timestamp").ok_or(ObserveError.CorruptedLedger)?;
+  let action = str_field(&v, &fields, &"action").ok_or(ObserveError.CorruptedLedger)?;
+  let outcome = str_field(&v, &fields, &"outcome").ok_or(ObserveError.CorruptedLedger)?;
+  let reason = str_field(&v, &fields, &"reason").ok_or(ObserveError.CorruptedLedger)?;
+  return Ok(ParsedLedgerRow { action: action, outcome: outcome, reason: reason, timestamp: ts });
+}
+
+pub fn ledger_to_observe_logs(ledger_bytes: &Bytes, fallback_ts_utc: &String) -> Result<Bytes, ObserveError>
+  intent "seer.ledger の追記専用記録を argus-observe 契約（ADR 0067 決定 2）の NDJSON ログへ変換する"
+  requires none
+  ensures none
+  effects none
+{
+  if !is_rfc3339_utc(&fallback_ts_utc) {
+    return Err(ObserveError.InvalidTimestamp);
+  }
+  let _ = verify_ledger(&ledger_bytes).map_err(|e| ObserveError.CorruptedLedger)?;
+  let n = ledger_bytes.byte_len();
+  let mut out = Bytes.new();
+  let mut line = Bytes.new();
+  let mut i = 0;
+  while i < n {
+    let c = ledger_bytes.get(i).unwrap_or(0);
+    if c == 10 {
+      let row = parse_ledger_row(&line)?;
+      let ts = match is_rfc3339_utc(&row.timestamp) {
+        true => row.timestamp.clone(),
+        false => fallback_ts_utc.clone(),
+      };
+      let level = match row.outcome == "allow" {
+        true => "INFO",
+        false => "WARN",
+      };
+      let st = action_to_stage_hint(&row.action);
+      let log_line = encode_log_line(&ts, &level, &row.reason, &row.action, &row.outcome, &st)?;
+      let _ = append_bytes(&mut out, &log_line);
+      line = Bytes.new();
+    } else {
+      line.push(c);
+    }
+    i = i + 1;
+  }
+  return Ok(out);
+}
+
+pub fn ledger_to_observe_metrics(ledger_bytes: &Bytes, ts_utc: &String) -> Result<Bytes, ObserveError>
+  intent "seer.ledger の記録から argus-observe 契約（ADR 0067 決定 3）の NDJSON メトリクスを生成する"
+  requires none
+  ensures none
+  effects none
+{
+  if !is_rfc3339_utc(&ts_utc) {
+    return Err(ObserveError.InvalidTimestamp);
+  }
+  let total = verify_ledger(&ledger_bytes).map_err(|e| ObserveError.CorruptedLedger)?;
+  let n = ledger_bytes.byte_len();
+  let mut allow_count = 0;
+  let mut deny_count = 0;
+  let mut line = Bytes.new();
+  let mut i = 0;
+  while i < n {
+    let c = ledger_bytes.get(i).unwrap_or(0);
+    if c == 10 {
+      let row = parse_ledger_row(&line)?;
+      if row.outcome == "allow" {
+        allow_count = allow_count + 1;
+      } else {
+        deny_count = deny_count + 1;
+      }
+      line = Bytes.new();
+    } else {
+      line.push(c);
+    }
+    i = i + 1;
+  }
+  let mut out = Bytes.new();
+  let empty_k = List.new();
+  let empty_v = List.new();
+  let m_total = encode_metric_line(&ts_utc, &"seer_preempt_ledger_records", &"gauge", total, &empty_k, &empty_v)?;
+  let _ = append_bytes(&mut out, &m_total);
+
+  let mut k_allow = List.new();
+  k_allow.push("outcome");
+  let mut v_allow = List.new();
+  v_allow.push("allow");
+  let m_allow = encode_metric_line(&ts_utc, &"seer_preempt_audit_events_total", &"counter", allow_count, &k_allow, &v_allow)?;
+  let _ = append_bytes(&mut out, &m_allow);
+
+  let mut k_deny = List.new();
+  k_deny.push("outcome");
+  let mut v_deny = List.new();
+  v_deny.push("deny");
+  let m_deny = encode_metric_line(&ts_utc, &"seer_preempt_audit_events_total", &"counter", deny_count, &k_deny, &v_deny)?;
+  let _ = append_bytes(&mut out, &m_deny);
+
+  return Ok(out);
+}
+
+pub fn cases_to_observe_metrics(cases: &List<CaseRecord>, ts_utc: &String) -> Result<Bytes, ObserveError>
+  intent "ケース一覧から段別・深刻度別の argus-observe 契約メトリクス（高カーディナリティ値排除）を生成する"
+  requires none
+  ensures none
+  effects none
+{
+  if !is_rfc3339_utc(&ts_utc) {
+    return Err(ObserveError.InvalidTimestamp);
+  }
+  let mut c_explore = 0;
+  let mut c_reproduce = 0;
+  let mut c_issue = 0;
+  let mut c_fix = 0;
+  let mut c_reviewed = 0;
+  let mut c_pr = 0;
+  let mut s_low = 0;
+  let mut s_medium = 0;
+  let mut s_high = 0;
+  let mut s_critical = 0;
+  let mut i = 0;
+  while i < cases.len() {
+    match cases.get(i) {
+      Some(c) => {
+        match c.stage {
+          Stage.Explore => {
+            c_explore = c_explore + 1;
+          }
+          Stage.Reproduce => {
+            c_reproduce = c_reproduce + 1;
+          }
+          Stage.IssueFiled => {
+            c_issue = c_issue + 1;
+          }
+          Stage.FixProposed => {
+            c_fix = c_fix + 1;
+          }
+          Stage.Reviewed => {
+            c_reviewed = c_reviewed + 1;
+          }
+          Stage.PrReady => {
+            c_pr = c_pr + 1;
+          }
+        }
+        if c.reproduced && c.issue_validated {
+          let sev = norm_severity(&c.issue_severity);
+          if sev == "low" {
+            s_low = s_low + 1;
+          } else if sev == "medium" {
+            s_medium = s_medium + 1;
+          } else if sev == "high" {
+            s_high = s_high + 1;
+          } else if sev == "critical" {
+            s_critical = s_critical + 1;
+          }
+        }
+      }
+      None => {}
+    }
+    i = i + 1;
+  }
+
+  let mut out = Bytes.new();
+  let mut ks = List.new();
+  ks.push("stage");
+
+  let mut v1 = List.new();
+  v1.push("explore");
+  let _ = append_bytes(&mut out, &encode_metric_line(&ts_utc, &"seer_preempt_cases_by_stage", &"gauge", c_explore, &ks, &v1)?);
+
+  let mut v2 = List.new();
+  v2.push("reproduce");
+  let _ = append_bytes(&mut out, &encode_metric_line(&ts_utc, &"seer_preempt_cases_by_stage", &"gauge", c_reproduce, &ks, &v2)?);
+
+  let mut v3 = List.new();
+  v3.push("issue_filed");
+  let _ = append_bytes(&mut out, &encode_metric_line(&ts_utc, &"seer_preempt_cases_by_stage", &"gauge", c_issue, &ks, &v3)?);
+
+  let mut v4 = List.new();
+  v4.push("fix_proposed");
+  let _ = append_bytes(&mut out, &encode_metric_line(&ts_utc, &"seer_preempt_cases_by_stage", &"gauge", c_fix, &ks, &v4)?);
+
+  let mut v5 = List.new();
+  v5.push("reviewed");
+  let _ = append_bytes(&mut out, &encode_metric_line(&ts_utc, &"seer_preempt_cases_by_stage", &"gauge", c_reviewed, &ks, &v5)?);
+
+  let mut v6 = List.new();
+  v6.push("pr_ready");
+  let _ = append_bytes(&mut out, &encode_metric_line(&ts_utc, &"seer_preempt_cases_by_stage", &"gauge", c_pr, &ks, &v6)?);
+
+  let mut ksev = List.new();
+  ksev.push("severity");
+
+  let mut sv1 = List.new();
+  sv1.push("low");
+  let _ = append_bytes(&mut out, &encode_metric_line(&ts_utc, &"seer_preempt_findings_by_severity", &"gauge", s_low, &ksev, &sv1)?);
+
+  let mut sv2 = List.new();
+  sv2.push("medium");
+  let _ = append_bytes(&mut out, &encode_metric_line(&ts_utc, &"seer_preempt_findings_by_severity", &"gauge", s_medium, &ksev, &sv2)?);
+
+  let mut sv3 = List.new();
+  sv3.push("high");
+  let _ = append_bytes(&mut out, &encode_metric_line(&ts_utc, &"seer_preempt_findings_by_severity", &"gauge", s_high, &ksev, &sv3)?);
+
+  let mut sv4 = List.new();
+  sv4.push("critical");
+  let _ = append_bytes(&mut out, &encode_metric_line(&ts_utc, &"seer_preempt_findings_by_severity", &"gauge", s_critical, &ksev, &sv4)?);
+
+  return Ok(out);
+}
+
+pub fn build_weakness_pattern(c: &CaseRecord, pattern_kind: &String, detection_hint: &String, ts_utc: &String) -> Result<Bytes, ObserveError>
+  intent "再現済みかつ Issue 検証済みのケースから argus-observe 引き渡し用の弱点パターン JSON を生成する（未再現は拒否・秘密非出力）"
+  requires none
+  ensures none
+  effects none
+{
+  if !is_rfc3339_utc(&ts_utc) {
+    return Err(ObserveError.InvalidTimestamp);
+  }
+  if !c.reproduced || !c.issue_validated {
+    return Err(ObserveError.NotReproduced);
+  }
+  if detection_hint.byte_len() == 0 {
+    return Err(ObserveError.InvalidHint);
+  }
+  let kind = norm_pattern_kind(&pattern_kind);
+  let severity = norm_severity(&c.issue_severity);
+  let disclosure = match c.issue_disclosure == "private_owner" {
+    true => "private_owner",
+    false => "public",
+  };
+  // 非公開扱いの場合は具体的な検知ヒントも伏せ、類型と深刻度のみを引き渡す
+  let hint = match disclosure == "private_owner" {
+    true => "redacted_for_private_disclosure",
+    false => sanitize_single_line(&detection_hint, 256),
+  };
+  let mut out = Bytes.new();
+  let _ = append_str(&mut out, &"{\"component\":");
+  let _ = append_json_string(&mut out, &component_name());
+  let _ = append_str(&mut out, &",\"detection_hint\":");
+  let _ = append_json_string(&mut out, &hint);
+  let _ = append_str(&mut out, &",\"disclosure\":");
+  let _ = append_json_string(&mut out, &disclosure);
+  let _ = append_str(&mut out, &",\"pattern_kind\":");
+  let _ = append_json_string(&mut out, &kind);
+  let _ = append_str(&mut out, &",\"severity\":");
+  let _ = append_json_string(&mut out, &severity);
+  let _ = append_str(&mut out, &",\"ts\":");
+  let _ = append_json_string(&mut out, &ts_utc);
+  let _ = append_str(&mut out, &"}\n");
+  return Ok(out);
+}
+
+pub fn build_orchestra_status(cases: &List<CaseRecord>, ledger_bytes: &Bytes, ts_utc: &String) -> Result<Bytes, ObserveError>
+  intent "orchestra の魔法陣ダッシュボード向けの読み取り専用状態表示 JSON を生成する（秘密非出力）"
+  requires none
+  ensures none
+  effects none
+{
+  if !is_rfc3339_utc(&ts_utc) {
+    return Err(ObserveError.InvalidTimestamp);
+  }
+  let ledger_records = verify_ledger(&ledger_bytes).map_err(|e| ObserveError.CorruptedLedger)?;
+  let mut c_explore = 0;
+  let mut c_reproduce = 0;
+  let mut c_issue = 0;
+  let mut c_fix = 0;
+  let mut c_reviewed = 0;
+  let mut c_pr = 0;
+  let mut reproduced_cases = 0;
+  let mut unreproduced_cases = 0;
+  let mut s_low = 0;
+  let mut s_medium = 0;
+  let mut s_high = 0;
+  let mut s_critical = 0;
+  let mut i = 0;
+  while i < cases.len() {
+    match cases.get(i) {
+      Some(c) => {
+        match c.stage {
+          Stage.Explore => {
+            c_explore = c_explore + 1;
+          }
+          Stage.Reproduce => {
+            c_reproduce = c_reproduce + 1;
+          }
+          Stage.IssueFiled => {
+            c_issue = c_issue + 1;
+          }
+          Stage.FixProposed => {
+            c_fix = c_fix + 1;
+          }
+          Stage.Reviewed => {
+            c_reviewed = c_reviewed + 1;
+          }
+          Stage.PrReady => {
+            c_pr = c_pr + 1;
+          }
+        }
+        if c.reproduced {
+          reproduced_cases = reproduced_cases + 1;
+        } else {
+          unreproduced_cases = unreproduced_cases + 1;
+        }
+        if c.reproduced && c.issue_validated {
+          let sev = norm_severity(&c.issue_severity);
+          if sev == "low" {
+            s_low = s_low + 1;
+          } else if sev == "medium" {
+            s_medium = s_medium + 1;
+          } else if sev == "high" {
+            s_high = s_high + 1;
+          } else if sev == "critical" {
+            s_critical = s_critical + 1;
+          }
+        }
+      }
+      None => {}
+    }
+    i = i + 1;
+  }
+
+  let team_state = match cases.len() == 0 {
+    true => "idle",
+    false => match c_fix > 0 {
+      true => "awaiting_review",
+      false => match c_reproduce > 0 {
+        true => "reproducing",
+        false => match c_explore > 0 {
+          true => "exploring",
+          false => match c_issue > 0 {
+            true => "fixing",
+            false => match c_reviewed > 0 {
+              true => "ready_for_pr",
+              false => "pr_ready",
+            },
+          },
+        },
+      },
+    },
+  };
+
+  let mut out = Bytes.new();
+  let _ = append_str(&mut out, &"{\"component\":");
+  let _ = append_json_string(&mut out, &component_name());
+  let _ = append_str(&mut out, &",\"findings\":{\"by_severity\":{\"critical\":");
+  let _ = append_nat(&mut out, s_critical);
+  let _ = append_str(&mut out, &",\"high\":");
+  let _ = append_nat(&mut out, s_high);
+  let _ = append_str(&mut out, &",\"low\":");
+  let _ = append_nat(&mut out, s_low);
+  let _ = append_str(&mut out, &",\"medium\":");
+  let _ = append_nat(&mut out, s_medium);
+  let _ = append_str(&mut out, &"},\"reproduced\":");
+  let _ = append_nat(&mut out, reproduced_cases);
+  let _ = append_str(&mut out, &",\"total\":");
+  let _ = append_nat(&mut out, cases.len());
+  let _ = append_str(&mut out, &",\"unreproduced\":");
+  let _ = append_nat(&mut out, unreproduced_cases);
+  let _ = append_str(&mut out, &"},\"ledger_records\":");
+  let _ = append_nat(&mut out, ledger_records);
+  let _ = append_str(&mut out, &",\"readonly\":true,\"stage_counts\":{\"explore\":");
+  let _ = append_nat(&mut out, c_explore);
+  let _ = append_str(&mut out, &",\"fix_proposed\":");
+  let _ = append_nat(&mut out, c_fix);
+  let _ = append_str(&mut out, &",\"issue_filed\":");
+  let _ = append_nat(&mut out, c_issue);
+  let _ = append_str(&mut out, &",\"pr_ready\":");
+  let _ = append_nat(&mut out, c_pr);
+  let _ = append_str(&mut out, &",\"reproduce\":");
+  let _ = append_nat(&mut out, c_reproduce);
+  let _ = append_str(&mut out, &",\"reviewed\":");
+  let _ = append_nat(&mut out, c_reviewed);
+  let _ = append_str(&mut out, &"},\"team_state\":");
+  let _ = append_json_string(&mut out, &team_state);
+  let _ = append_str(&mut out, &",\"ts\":");
+  let _ = append_json_string(&mut out, &ts_utc);
+  let _ = append_str(&mut out, &"}\n");
+  return Ok(out);
+}

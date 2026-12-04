@@ -1,0 +1,433 @@
+// 段 4（他部品との連携）の単体試験（ADR 0077 決定 4・決定 6 段 4、ADR 0067 決定 2・3）。
+// 評価器とネイティブ出力の両方で同じ結果（0）になることを検証する。
+//
+// 検証項目:
+//   1. argus-observe 契約の NDJSON ログ（必須 4 項目・64 KiB 切り詰め・ledger からの変換）
+//   2. argus-observe 契約の NDJSON メトリクス（seer_preempt_ 接頭辞・component 正規化・ラベル上限 10）
+//   3. 秘密非出力（資格情報・トークン・秘密鍵・mock: がログ・メトリクス・弱点パターン・orchestra 状態出力に一切出ないこと）
+//   4. 高カーディナリティ値のラベル排除（SHA・パス・任意入力がメトリクスラベルに一切入らないこと）
+//   5. 弱点パターンの引き渡し（再現済み＋Issue 検証済みのみ成功・未再現は拒否・private_owner は詳細非出力）
+//   6. orchestra への読み取り専用状態表示用出力（team_state・各段件数・発見状況件数・秘密非出力）
+
+module seertest.observetest
+  targets server
+  trust none
+
+use seer.isolation.new_limits;
+use seer.ledger.append_record;
+use seer.ledger.new_record;
+use seer.observe.build_orchestra_status;
+use seer.observe.build_weakness_pattern;
+use seer.observe.cases_to_observe_metrics;
+use seer.observe.contains_secret;
+use seer.observe.encode_log_line;
+use seer.observe.encode_metric_line;
+use seer.observe.is_rfc3339_utc;
+use seer.observe.ledger_to_observe_logs;
+use seer.observe.ledger_to_observe_metrics;
+use seer.observe.max_log_line_bytes;
+use seer.observe.norm_action;
+use seer.observe.norm_pattern_kind;
+use seer.observe.norm_severity;
+use seer.observe.norm_stage;
+use seer.observe.observe_error_code;
+use seer.pipeline.step_explore;
+use seer.pipeline.step_file_issue;
+use seer.pipeline.step_propose_fix;
+use seer.pipeline.step_reproduce;
+use seer.scope.parse_scope;
+use seer.workflow.Lineage;
+
+fn has_substr(haystack: &Bytes, needle: &String) -> Bool
+  intent "haystack 内に needle のバイト列がそのまま含まれるか"
+  requires none
+  ensures none
+  effects none
+{
+  let nb = needle.as_bytes();
+  let hlen = haystack.byte_len();
+  let nlen = nb.byte_len();
+  if nlen == 0 || nlen > hlen {
+    return false;
+  }
+  let mut i = 0;
+  while i <= hlen - nlen {
+    let mut j = 0;
+    let mut ok = true;
+    while j < nlen {
+      if haystack.get(i + j).unwrap_or(0) != nb.get(j).unwrap_or(0) {
+        ok = false;
+        j = nlen;
+      } else {
+        j = j + 1;
+      }
+    }
+    if ok {
+      return true;
+    }
+    i = i + 1;
+  }
+  return false;
+}
+
+fn test_log_contract() -> Result<Int, Int>
+  intent "argus-observe 契約のログ生成・不正入力拒否・64 KiB 切り詰めを検証する"
+  requires none
+  ensures none
+  effects none
+{
+  if !is_rfc3339_utc(&"2026-12-05T03:50:00Z") {
+    return Err(101);
+  }
+  if !is_rfc3339_utc(&"2026-12-05T03:50:00.123456Z") {
+    return Err(102);
+  }
+  if is_rfc3339_utc(&"2026-12-05T03:50:00+09:00") {
+    return Err(103);
+  }
+  // 年月日・時分秒の範囲外を拒否し、閏年 2/29 を受理すること
+  if is_rfc3339_utc(&"2026-99-99T99:99:99Z") || is_rfc3339_utc(&"2026-02-29T00:00:00Z") || is_rfc3339_utc(&"2026-04-31T00:00:00Z") {
+    return Err(114);
+  }
+  if is_rfc3339_utc(&"2026-12-05T24:00:00Z") || is_rfc3339_utc(&"2026-12-05T00:60:00Z") || is_rfc3339_utc(&"2026-12-05T00:00:60Z") {
+    return Err(115);
+  }
+  if !is_rfc3339_utc(&"2024-02-29T23:59:59Z") {
+    return Err(116);
+  }
+  // 不正な ledger タイムスタンプ（2026-99-99T99:99:99Z）は fallback_ts_utc へフォールバックすること
+  let bad_ts_rec = new_record("2026-99-99T99:99:99Z", "agy", "explore", "goodnasubi/sigil-mock-target", "allow", "ok");
+  let bad_ts_led = append_record(&Bytes.new(), &bad_ts_rec).map_err(|e| 117)?;
+  let fb_logs = ledger_to_observe_logs(&bad_ts_led, &"2026-12-05T04:00:00Z").map_err(|e| 118)?;
+  if has_substr(&fb_logs, &"2026-99-99T99:99:99Z") || !has_substr(&fb_logs, &"\"ts\":\"2026-12-05T04:00:00Z\"") {
+    return Err(119);
+  }
+  let bad_ts = encode_log_line(&"not-a-ts", &"INFO", &"ok", &"explore", &"allow", &"explore");
+  let c1 = match bad_ts {
+    Ok(_) => 0,
+    Err(e) => observe_error_code(&e),
+  };
+  if c1 != 1 {
+    return Err(104);
+  }
+  let bad_lvl = encode_log_line(&"2026-12-05T03:50:00Z", &"TRACE", &"ok", &"explore", &"allow", &"explore");
+  let c2 = match bad_lvl {
+    Ok(_) => 0,
+    Err(e) => observe_error_code(&e),
+  };
+  if c2 != 2 {
+    return Err(105);
+  }
+  let ok_line = encode_log_line(&"2026-12-05T03:50:00Z", &"INFO", &"audit started", &"explore", &"allow", &"explore").map_err(|e| 106)?;
+  if !has_substr(&ok_line, &"\"component\":\"sigil-seer-preempt\"") {
+    return Err(107);
+  }
+  if !has_substr(&ok_line, &"\"level\":\"INFO\"") {
+    return Err(108);
+  }
+  if !has_substr(&ok_line, &"\"msg\":\"audit started\"") {
+    return Err(109);
+  }
+  if !has_substr(&ok_line, &"\"ts\":\"2026-12-05T03:50:00Z\"") {
+    return Err(110);
+  }
+  let mut big = Bytes.new();
+  let mut i = 0;
+  while i < 70000 {
+    big.push(97);
+    i = i + 1;
+  }
+  let big_s = big.to_string_utf8().unwrap_or("");
+  let trunc = encode_log_line(&"2026-12-05T03:50:00Z", &"WARN", &big_s, &"reproduce", &"allow", &"reproduce").map_err(|e| 111)?;
+  if trunc.byte_len() > max_log_line_bytes() {
+    return Err(112);
+  }
+  if !has_substr(&trunc, &"\"truncated\":true") {
+    return Err(113);
+  }
+  return Ok(0);
+}
+
+fn test_secret_non_emission() -> Result<Int, Int>
+  intent "秘密情報がログ・ledger 変換・弱点パターン・orchestra 状態出力に一切出ないことを検証する"
+  requires none
+  ensures none
+  effects none
+{
+  if !contains_secret(&"ghp_abcdefghijklmnopqrstuvwxyz123456") {
+    return Err(201);
+  }
+  if !contains_secret(&"Bearer super-secret-value") {
+    return Err(202);
+  }
+  if !contains_secret(&"mock:verify-token") {
+    return Err(203);
+  }
+  if !contains_secret(&"-----BEGIN PRIVATE KEY-----") {
+    return Err(204);
+  }
+  if contains_secret(&"bounds underflow in parser") {
+    return Err(205);
+  }
+  let leaked = "failed with ghp_1234567890abcdef and password=hunter2";
+  let line = encode_log_line(&"2026-12-05T03:50:00Z", &"ERROR", &leaked, &"reproduce", &"deny", &"reproduce").map_err(|e| 206)?;
+  if has_substr(&line, &"ghp_1234567890abcdef") || has_substr(&line, &"hunter2") {
+    return Err(207);
+  }
+  if !has_substr(&line, &"\"msg\":\"[REDACTED]\"") {
+    return Err(208);
+  }
+  // タブ等の空白正規化後に "Bearer " になる入力も [REDACTED] に伏せられること
+  let tab_secret = "auth Bearer\tabc123";
+  let tab_line = encode_log_line(&"2026-12-05T03:50:00Z", &"ERROR", &tab_secret, &"reproduce", &"deny", &"reproduce").map_err(|e| 213)?;
+  if has_substr(&tab_line, &"abc123") || !has_substr(&tab_line, &"\"msg\":\"[REDACTED]\"") {
+    return Err(214);
+  }
+  let r1 = new_record("2026-12-05T03:50:00Z", "agy", "reproduce", "goodnasubi/sigil-mock-target", "deny", "rejected token=sk-live-999999");
+  let led = append_record(&Bytes.new(), &r1).map_err(|e| 209)?;
+  let logs = ledger_to_observe_logs(&led, &"2026-12-05T03:50:00Z").map_err(|e| 210)?;
+  if has_substr(&logs, &"sk-live-999999") {
+    return Err(211);
+  }
+  if !has_substr(&logs, &"\"msg\":\"[REDACTED]\"") {
+    return Err(212);
+  }
+  return Ok(0);
+}
+
+fn test_metrics_and_cardinality() -> Result<Int, Int>
+  intent "argus-observe メトリクス契約（接頭辞・component 正規化・ラベル上限・高カーディナリティ排除）を検証する"
+  requires none
+  ensures none
+  effects none
+{
+  let bad_name = encode_metric_line(&"2026-12-05T03:50:00Z", &"http_requests_total", &"counter", 1, &List.new(), &List.new());
+  let c1 = match bad_name {
+    Ok(_) => 0,
+    Err(e) => observe_error_code(&e),
+  };
+  if c1 != 3 {
+    return Err(301);
+  }
+  // 秘密兆候を含むメトリクス名も拒否すること
+  let sec_name = encode_metric_line(&"2026-12-05T03:50:00Z", &"seer_preempt_ghp_abcdef", &"counter", 1, &List.new(), &List.new());
+  let c_sec_name = match sec_name {
+    Ok(_) => 0,
+    Err(e) => observe_error_code(&e),
+  };
+  if c_sec_name != 3 {
+    return Err(319);
+  }
+  let mut k10 = List.new();
+  let mut v10 = List.new();
+  let mut i = 0;
+  while i < 10 {
+    k10.push("k");
+    v10.push("v");
+    i = i + 1;
+  }
+  let too_many = encode_metric_line(&"2026-12-05T03:50:00Z", &"seer_preempt_test_total", &"counter", 1, &k10, &v10);
+  let c2 = match too_many {
+    Ok(_) => 0,
+    Err(e) => observe_error_code(&e),
+  };
+  if c2 != 4 {
+    return Err(302);
+  }
+  let mut kc = List.new();
+  kc.push("component");
+  kc.push("outcome");
+  let mut vc = List.new();
+  vc.push("spoofed-component");
+  vc.push("allow");
+  let mline = encode_metric_line(&"2026-12-05T03:50:00Z", &"seer_preempt_audit_events_total", &"counter", 3, &kc, &vc).map_err(|e| 303)?;
+  if has_substr(&mline, &"spoofed-component") {
+    return Err(304);
+  }
+  if !has_substr(&mline, &"\"labels\":{\"component\":\"sigil-seer-preempt\",\"outcome\":\"allow\"}") {
+    return Err(305);
+  }
+  // 公開 API encode_metric_line 自体が秘密・未許可キーを拒否し、高カーディナリティ値を有限語彙へ正規化すること
+  let mut k_tok = List.new();
+  k_tok.push("token");
+  let mut v_tok = List.new();
+  v_tok.push("ghp_abcdef");
+  let c_tok = match encode_metric_line(&"2026-12-05T03:50:00Z", &"seer_preempt_test_total", &"counter", 1, &k_tok, &v_tok) {
+    Ok(_) => 0,
+    Err(e) => observe_error_code(&e),
+  };
+  if c_tok != 8 {
+    return Err(314);
+  }
+  let mut k_secv = List.new();
+  k_secv.push("outcome");
+  let mut v_secv = List.new();
+  v_secv.push("ghp_secret123");
+  let c_secv = match encode_metric_line(&"2026-12-05T03:50:00Z", &"seer_preempt_test_total", &"counter", 1, &k_secv, &v_secv) {
+    Ok(_) => 0,
+    Err(e) => observe_error_code(&e),
+  };
+  if c_secv != 8 {
+    return Err(315);
+  }
+  let mut k_cid = List.new();
+  k_cid.push("case_id");
+  let mut v_cid = List.new();
+  v_cid.push("case-123");
+  let c_cid = match encode_metric_line(&"2026-12-05T03:50:00Z", &"seer_preempt_test_total", &"counter", 1, &k_cid, &v_cid) {
+    Ok(_) => 0,
+    Err(e) => observe_error_code(&e),
+  };
+  if c_cid != 8 {
+    return Err(316);
+  }
+  let sha = "0123456789abcdef0123456789abcdef01234567";
+  let path = "/home/user/secret/file.sigil";
+  let mut k_stg = List.new();
+  k_stg.push("stage");
+  let mut v_stg = List.new();
+  v_stg.push(sha.clone());
+  let m_stg = encode_metric_line(&"2026-12-05T03:50:00Z", &"seer_preempt_test_total", &"counter", 1, &k_stg, &v_stg).map_err(|e| 317)?;
+  if has_substr(&m_stg, &sha) || !has_substr(&m_stg, &"\"stage\":\"other\"") {
+    return Err(318);
+  }
+  if norm_action(&sha) != "other" || norm_action(&path) != "other" {
+    return Err(306);
+  }
+  if norm_stage(&sha) != "other" || norm_severity(&path) != "unknown" || norm_pattern_kind(&sha) != "other" {
+    return Err(307);
+  }
+  let r1 = new_record("2026-12-05T03:50:00Z", "agy-actor-999", "explore", "goodnasubi/sigil-mock-target", "allow", sha.clone());
+  let r2 = new_record("2026-12-05T03:51:00Z", "agy-actor-999", "reproduce", "goodnasubi/sigil-mock-target", "deny", path.clone());
+  let l1 = append_record(&Bytes.new(), &r1).map_err(|e| 308)?;
+  let l2 = append_record(&l1, &r2).map_err(|e| 309)?;
+  let metrics = ledger_to_observe_metrics(&l2, &"2026-12-05T03:52:00Z").map_err(|e| 310)?;
+  if has_substr(&metrics, &sha) || has_substr(&metrics, &path) || has_substr(&metrics, &"agy-actor-999") {
+    return Err(311);
+  }
+  if !has_substr(&metrics, &"\"name\":\"seer_preempt_ledger_records\"") {
+    return Err(312);
+  }
+  if !has_substr(&metrics, &"\"name\":\"seer_preempt_audit_events_total\"") {
+    return Err(313);
+  }
+  return Ok(0);
+}
+
+fn test_pattern_and_orchestra() -> Result<Int, Int>
+  intent "弱点パターンの引き渡しと orchestra への状態表示用出力を検証する"
+  requires none
+  ensures none
+  effects none
+{
+  let scope_json = "{\"version\":\"v1\",\"repos\":[\"goodnasubi/sigil-mock-target\"],\"hosts\":[\"sandbox.internal\"],\"addresses\":[\"127.0.0.1\"]}";
+  let scope = parse_scope(&scope_json.as_bytes()).map_err(|e| 401)?;
+  let req_json = "{\"version\":\"v1\",\"target_kind\":\"repo\",\"target\":\"goodnasubi/sigil-mock-target\",\"owned_by_us\":true,\"purpose\":\"defensive_audit\",\"environment\":\"isolated\"}";
+  let sha = "abcdef0123456789abcdef0123456789abcdef01";
+
+  let e1 = step_explore(&scope, &req_json.as_bytes(), &Bytes.new(), "agy", "case-unrepro", sha.clone(), "suspect bug", "2026-12-05T03:50:00Z").map_err(|e| 402)?;
+  let r1 = step_reproduce(&scope, &e1.case_record, &e1.ledger, "agy", "sb-1", "mock:token-1", new_limits(5, 10000, 4096), false, 50, 128, "not reproduced", "2026-12-05T03:51:00Z").map_err(|e| 403)?;
+  let pat_reject = build_weakness_pattern(&r1.case_record, &"bounds_error", &"watch negative index", &"2026-12-05T03:52:00Z");
+  let c_rej = match pat_reject {
+    Ok(_) => 0,
+    Err(e) => observe_error_code(&e),
+  };
+  if c_rej != 6 {
+    return Err(404);
+  }
+
+  let e2 = step_explore(&scope, &req_json.as_bytes(), &r1.ledger, "agy", "case-repro", sha.clone(), "bounds underflow", "2026-12-05T03:53:00Z").map_err(|e| 405)?;
+  let r2 = step_reproduce(&scope, &e2.case_record, &e2.ledger, "agy", "sb-2", "mock:token-2", new_limits(5, 10000, 4096), true, 80, 256, "bounds underflow reproduced", "2026-12-05T03:54:00Z").map_err(|e| 406)?;
+  let issue_json = "{\"version\":\"v1\",\"target_repo\":\"goodnasubi/sigil-mock-target\",\"commit_sha\":\"abcdef0123456789abcdef0123456789abcdef01\",\"repro_steps\":\"run parser in sandbox\",\"isolated_env\":\"sb-2\",\"observed_result\":\"bounds underflow reproduced\",\"reproduced_at\":\"2026-12-05T03:54:00Z\",\"impact\":\"availability\",\"severity\":\"medium\",\"acceptance_criteria\":\"add bounds check\",\"disclosure\":\"public\"}";
+  let f2 = step_file_issue(&scope, &r2.case_record, &issue_json.as_bytes(), &r2.ledger, "agy", "2026-12-05T03:55:00Z").map_err(|e| 407)?;
+  let p2 = step_propose_fix(&f2.case_record, &f2.ledger, "agy", &Lineage.Gemini, "agy/E/fix-1", "add bounds check", "2026-12-05T03:56:00Z").map_err(|e| 408)?;
+
+  let pat_ok = build_weakness_pattern(&p2.case_record, &"bounds_error", &"detect repeated parser panic on negative length", &"2026-12-05T03:57:00Z").map_err(|e| 409)?;
+  if !has_substr(&pat_ok, &"\"pattern_kind\":\"bounds_error\"") {
+    return Err(410);
+  }
+  if !has_substr(&pat_ok, &"\"severity\":\"medium\"") {
+    return Err(411);
+  }
+  if has_substr(&pat_ok, &sha) || has_substr(&pat_ok, &"case-repro") || has_substr(&pat_ok, &"mock:token-2") {
+    return Err(412);
+  }
+  let pat_sec = build_weakness_pattern(&p2.case_record, &"info_disclosure", &"leak Bearer topsecret123", &"2026-12-05T03:57:00Z").map_err(|e| 413)?;
+  if has_substr(&pat_sec, &"topsecret123") || !has_substr(&pat_sec, &"\"detection_hint\":\"[REDACTED]\"") {
+    return Err(414);
+  }
+  // マルチバイト UTF-8（'あ' × 86 = 258 バイト）が 256 バイト上限で文字境界を保って切り詰められ、[REDACTED] にならないこと
+  let mut jp_bytes = Bytes.new();
+  let mut ji = 0;
+  while ji < 86 {
+    jp_bytes.push(227);
+    jp_bytes.push(129);
+    jp_bytes.push(130);
+    ji = ji + 1;
+  }
+  let jp_hint = jp_bytes.to_string_utf8().unwrap_or("");
+  let pat_jp = build_weakness_pattern(&p2.case_record, &"bounds_error", &jp_hint, &"2026-12-05T03:57:00Z").map_err(|e| 426)?;
+  if has_substr(&pat_jp, &"[REDACTED]") || !has_substr(&pat_jp, &"\"detection_hint\":\"あああ") {
+    return Err(427);
+  }
+
+  let mut cases = List.new();
+  cases.push(r1.case_record);
+  cases.push(p2.case_record);
+  let cm = cases_to_observe_metrics(&cases, &"2026-12-05T03:58:00Z").map_err(|e| 415)?;
+  if !has_substr(&cm, &"\"name\":\"seer_preempt_cases_by_stage\"") {
+    return Err(416);
+  }
+  if !has_substr(&cm, &"\"name\":\"seer_preempt_findings_by_severity\"") {
+    return Err(417);
+  }
+  if has_substr(&cm, &sha) || has_substr(&cm, &"case-repro") || has_substr(&cm, &"mock:token-2") {
+    return Err(418);
+  }
+
+  let orch = build_orchestra_status(&cases, &p2.ledger, &"2026-12-05T03:58:00Z").map_err(|e| 419)?;
+  if !has_substr(&orch, &"\"readonly\":true") {
+    return Err(420);
+  }
+  if !has_substr(&orch, &"\"team_state\":\"awaiting_review\"") {
+    return Err(421);
+  }
+  if !has_substr(&orch, &"\"reproduced\":1,\"total\":2,\"unreproduced\":1") {
+    return Err(422);
+  }
+  if !has_substr(&orch, &"\"medium\":1") {
+    return Err(423);
+  }
+  if !has_substr(&orch, &"\"ledger_records\":6") {
+    return Err(424);
+  }
+  if has_substr(&orch, &sha) || has_substr(&orch, &"mock:token-2") {
+    return Err(425);
+  }
+  return Ok(0);
+}
+
+fn run_all() -> Result<Int, Int>
+  intent "段 4 の全試験を順に実行する"
+  requires none
+  ensures none
+  effects none
+{
+  let _ = test_log_contract()?;
+  let _ = test_secret_non_emission()?;
+  let _ = test_metrics_and_cardinality()?;
+  let _ = test_pattern_and_orchestra()?;
+  return Ok(0);
+}
+
+pub fn run() -> Int
+  intent "段 4 の全試験を実行する（0 で全通過）"
+  requires none
+  ensures none
+  effects none
+{
+  return match run_all() {
+    Ok(v) => v,
+    Err(code) => code,
+  };
+}
