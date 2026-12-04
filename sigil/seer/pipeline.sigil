@@ -15,6 +15,7 @@ module seer.pipeline
   targets server
   trust none
 
+use seer.isolation.IsolationError;
 use seer.isolation.OperationKind;
 use seer.isolation.TrialLimits;
 use seer.isolation.check_operation;
@@ -431,17 +432,47 @@ pub fn step_reproduce(scope: &AuditScope, c: &CaseRecord, ledger: &Bytes, actor:
     return Err(PipelineError.InvalidInput);
   }
   let wf = to_audit_case(&c);
-  let next_wf = record_reproduction(&wf, &Role.Verifier, reproduced).map_err(|e| map_workflow_error(&e))?;
+  let _ = record_reproduction(&wf, &Role.Verifier, reproduced).map_err(|e| map_workflow_error(&e))?;
   let mut sb = create_sandbox(&scope, sandbox_id.clone(), c.case_id.clone(), actor.clone(), c.target_repo.clone(), credential_label, limits, timestamp.clone()).map_err(|e| PipelineError.IsolationFailed)?;
   let _ = check_operation(&mut sb, &OperationKind.SandboxLocal, &"reproduce hypothesis in isolated sandbox", &timestamp).map_err(|e| PipelineError.IsolationFailed)?;
-  let _ = record_trial(&mut sb, elapsed_ms, output_bytes, &timestamp).map_err(|e| PipelineError.IsolationFailed)?;
+  let mut trial_aborted = false;
+  match record_trial(&mut sb, elapsed_ms, output_bytes, &timestamp) {
+    Ok(_) => {
+      trial_aborted = false;
+    }
+    Err(e) => {
+      let is_limit = match e {
+        IsolationError.LimitExceededAttempts => true,
+        IsolationError.LimitExceededTime => true,
+        IsolationError.LimitExceededOutput => true,
+        _ => false,
+      };
+      if !is_limit {
+        let _ = destroy_sandbox(&mut sb, &actor, &timestamp);
+        return Err(PipelineError.IsolationFailed);
+      }
+      trial_aborted = true;
+    }
+  }
   let evidence_bytes = destroy_sandbox(&mut sb, &actor, &timestamp).map_err(|e| PipelineError.IsolationFailed)?;
   let sandbox_evidence = evidence_bytes.to_string_utf8().map_err(|e| PipelineError.IsolationFailed)?;
-  let reason = match reproduced {
-    true => "reproduced in isolated sandbox; evidence preserved",
-    false => "not reproduced in isolated sandbox; hypothesis not eligible for issue",
+  let effective_reproduced = match trial_aborted {
+    true => false,
+    false => reproduced,
   };
-  let next_ledger = append_log(&ledger, &timestamp, &actor, &"reproduce", &c.target_repo, &"allow", &reason)?;
+  let next_wf = record_reproduction(&wf, &Role.Verifier, effective_reproduced).map_err(|e| map_workflow_error(&e))?;
+  let outcome = match trial_aborted {
+    true => "deny",
+    false => "allow",
+  };
+  let reason = match trial_aborted {
+    true => "reproduction aborted by trial limit; sandbox destroyed and evidence preserved",
+    false => match reproduced {
+      true => "reproduced in isolated sandbox; evidence preserved",
+      false => "not reproduced in isolated sandbox; hypothesis not eligible for issue",
+    },
+  };
+  let next_ledger = append_log(&ledger, &timestamp, &actor, &"reproduce", &c.target_repo, &outcome, &reason)?;
   let rec = CaseRecord { case_id: c.case_id.clone(), target_repo: c.target_repo.clone(), commit_sha: c.commit_sha.clone(), hypothesis_summary: c.hypothesis_summary.clone(), stage: next_wf.stage, reproduced: next_wf.reproduced, isolated_env: sandbox_id, observed_result: observed_result, sandbox_evidence: sandbox_evidence, issue_validated: false, issue_severity: "", issue_disclosure: "", fix_lineage: None, fix_branch: "", reviewer_lineage: None, review_approved: false, pr_title: "" };
   return Ok(StepOutcome { case_record: rec, ledger: next_ledger });
 }

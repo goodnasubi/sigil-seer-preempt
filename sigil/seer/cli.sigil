@@ -213,6 +213,24 @@ fn cmd_scope_check(argv: &List<String>) -> Result<String, CliErr>
   return Err(err1("deny"));
 }
 
+fn read_optional_case(path: &String, limit: Int) -> Result<Option<Bytes>, CliErr>
+  intent "既存ケースを読み込む。ファイルが存在しない場合のみ None を返し、それ以外の読み取り失敗はエラーを返す"
+  requires limit > 0
+  ensures none
+  effects fs.read
+{
+  return match fs.read_bytes(&Path.new(&path), limit) {
+    Ok(b) => Ok(Some(b)),
+    Err(e) => match e {
+      BinaryIoError.Io(io) => match io {
+        IoError.NotFound(_) => Ok(None),
+        _ => Err(err2("failed to read existing case")),
+      },
+      _ => Err(err2("failed to read existing case")),
+    },
+  };
+}
+
 fn cmd_explore(argv: &List<String>) -> Result<String, CliErr>
   intent "探索段を実行しケースと記録を書き出す"
   requires none
@@ -231,10 +249,11 @@ fn cmd_explore(argv: &List<String>) -> Result<String, CliErr>
   let scope_bytes = fs.read_bytes(&Path.new(&scope_path), max_scope_bytes()).map_err(|e| err2("failed to read scope"))?;
   let scope = parse_scope(&scope_bytes).map_err(|e| err1("invalid scope"))?;
   let req_bytes = fs.read_bytes(&Path.new(&req_path), max_request_bytes()).map_err(|e| err2("failed to read request"))?;
+  let prev_case = read_optional_case(&case_path, max_case_bytes())?;
   let ledger_bytes = read_ledger_or_empty(&ledger_path, max_ledger_file_bytes())?;
   let out = step_explore(&scope, &req_bytes, &ledger_bytes, actor, case_id, commit_sha, summary, timestamp).map_err(|e| map_pipe_err(&e))?;
   let case_json = serialize_case(&out.case_record);
-  let _ = commit_case_and_ledger(&case_path, None, &case_json, &ledger_path, &out.ledger)?;
+  let _ = commit_case_and_ledger(&case_path, prev_case, &case_json, &ledger_path, &out.ledger)?;
   return Ok(stage_name(&out.case_record.stage));
 }
 
