@@ -45,7 +45,7 @@ ok "fmt（${#FILES[@]} ファイル）"
 (cd "$SIGIL_ROOT" && "$SIGIL" check --root . "${FILES[@]}" > "$TMP/check.log" 2>&1) || { cat "$TMP/check.log" >&2; fail "sigil check"; }
 ok "check（${#FILES[@]} ファイル）"
 
-# 4. 段 1・段 2・段 3 の試験（評価器とネイティブ）および CLI 通し試験
+# 4. 段 1〜段 4 の試験（評価器とネイティブ）および CLI 通し試験
 expect_eq() {
   [[ "$2" == "$3" ]] || fail "$1: 実際 '$2'、期待 '$3'"
   ok "$1 = $3"
@@ -58,6 +58,8 @@ if [[ "${CHECK_EVAL:-1}" == "1" ]]; then
   expect_eq "段 2 の試験（評価器）" "$OUT2" 0
   OUT3=$(cd "$SIGIL_ROOT" && timeout 300 "$SIGIL" run --root . seertest/pipelinetest.sigil run 2>&1) || fail "段 3 の試験（評価器）が異常終了またはタイムアウト: $OUT3"
   expect_eq "段 3 の試験（評価器）" "$OUT3" 0
+  OUT4=$(cd "$SIGIL_ROOT" && timeout 300 "$SIGIL" run --root . seertest/observetest.sigil run 2>&1) || fail "段 4 の試験（評価器）が異常終了またはタイムアウト: $OUT4"
+  expect_eq "段 4 の試験（評価器）" "$OUT4" 0
 fi
 
 NATIVE=${CHECK_NATIVE:-auto}
@@ -74,9 +76,13 @@ if [[ "$NATIVE" == "1" ]]; then
   EXE3="$TMP/native_pipelinetest"
   (cd "$SIGIL_ROOT" && "$SIGIL" build --root . seertest/pipelinetest.sigil run -o "$EXE3" > "$TMP/build3.log" 2>&1) || { cat "$TMP/build3.log" >&2; fail "段 3 ネイティブ出力のビルド"; }
   expect_eq "段 3 の試験（ネイティブ）" "$(timeout 300 "$EXE3" 2>&1)" 0
+  EXE4="$TMP/native_observetest"
+  (cd "$SIGIL_ROOT" && "$SIGIL" build --root . seertest/observetest.sigil run -o "$EXE4" > "$TMP/build4.log" 2>&1) || { cat "$TMP/build4.log" >&2; fail "段 4 ネイティブ出力のビルド"; }
+  expect_eq "段 4 の試験（ネイティブ）" "$(timeout 300 "$EXE4" 2>&1)" 0
   CLI_EXE="$TMP/seer-preempt"
-  (cd "$SIGIL_ROOT" && "$SIGIL" build --raw-argv --root . seer/cli.sigil main -o "$CLI_EXE" > "$TMP/build_cli.log" 2>&1) || { cat "$TMP/build_cli.log" >&2; fail "段 3 CLI ネイティブ出力のビルド"; }
+  (cd "$SIGIL_ROOT" && "$SIGIL" build --raw-argv --root . seer/cli.sigil main -o "$CLI_EXE" > "$TMP/build_cli.log" 2>&1) || { cat "$TMP/build_cli.log" >&2; fail "CLI ネイティブ出力のビルド"; }
   bash "$ROOT/scripts/stage3_e2e.sh" "$CLI_EXE" || fail "段 3 模擬リポジトリ CLI 通し試験"
+  bash "$ROOT/scripts/stage4_e2e.sh" "$CLI_EXE" || fail "段 4 他部品連携 CLI 通し試験"
 else
   echo "note: ネイティブ出力の試験は省略した（Linux x86-64 と cc が要る）" >&2
 fi

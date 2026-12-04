@@ -8,8 +8,12 @@
 //   file-issue  --scope <file> --case <file> --issue <file> --ledger <file> --actor <actor> --timestamp <ts>
 //   propose-fix --case <file> --ledger <file> --actor <actor> --fixer-lineage <claude|gemini|codex|human> --branch <branch> --summary <text> --timestamp <ts>
 //   review      --case <file> --ledger <file> --actor <actor> --reviewer-lineage <claude|gemini|codex|human> --approved <true|false> --comment <text> --timestamp <ts>
-//   finalize-pr --case <file> --ledger <file> --actor <actor> --pr-title <title> --timestamp <ts>
-//   status      --case <file>
+//   finalize-pr      --case <file> --ledger <file> --actor <actor> --pr-title <title> --timestamp <ts>
+//   status           --case <file>
+//   export-logs      --ledger <file> --ts <utc-rfc3339>
+//   export-metrics   --ledger <file> --ts <utc-rfc3339> [--case <file>]
+//   export-pattern   --case <file> --pattern-kind <kind> --detection-hint <text> --ts <utc-rfc3339>
+//   orchestra-status --ledger <file> --ts <utc-rfc3339> [--case <file>]
 //
 // 終了コード:
 //   0: 成功
@@ -23,6 +27,14 @@ module seer.cli
 use seer.isolation.TrialLimits;
 use seer.isolation.new_limits;
 use seer.issue.max_issue_bytes;
+use seer.jsonutil.append_bytes;
+use seer.observe.ObserveError;
+use seer.observe.build_orchestra_status;
+use seer.observe.build_weakness_pattern;
+use seer.observe.cases_to_observe_metrics;
+use seer.observe.ledger_to_observe_logs;
+use seer.observe.ledger_to_observe_metrics;
+use seer.observe.observe_error_name;
 use seer.pipeline.PipelineError;
 use seer.pipeline.max_case_bytes;
 use seer.pipeline.parse_case;
@@ -509,6 +521,113 @@ fn cmd_status(argv: &List<String>) -> Result<String, CliErr>
   return Ok(stage_name(&c.stage));
 }
 
+fn map_obs_err(e: &ObserveError) -> CliErr
+  intent "ObserveError を CliErr（終了コード 1）へ変換する"
+  requires none
+  ensures result.code == 1
+  effects none
+{
+  return err1(observe_error_name(&e));
+}
+
+fn trim_trailing_lf(b: &Bytes) -> String
+  intent "末尾の改行 1 つを除いて UTF-8 文字列へ変換する"
+  requires none
+  ensures none
+  effects none
+{
+  let n = b.byte_len();
+  if n == 0 {
+    return "";
+  }
+  let end = match b.get(n - 1).unwrap_or(0) == 10 {
+    true => n - 1,
+    false => n,
+  };
+  let mut out = Bytes.new();
+  let mut i = 0;
+  while i < end {
+    out.push(b.get(i).unwrap_or(0));
+    i = i + 1;
+  }
+  return out.to_string_utf8().unwrap_or("");
+}
+
+fn cmd_export_logs(argv: &List<String>) -> Result<String, CliErr>
+  intent "追記専用記録を argus-observe 契約の NDJSON ログへ変換して出力する"
+  requires none
+  ensures none
+  effects fs.read
+{
+  let ledger_path = req_flag(&argv, &"--ledger", "missing --ledger")?;
+  let ts = req_flag(&argv, &"--ts", "missing --ts")?;
+  let ledger_bytes = read_ledger_or_empty(&ledger_path, max_ledger_file_bytes())?;
+  let out = ledger_to_observe_logs(&ledger_bytes, &ts).map_err(|e| map_obs_err(&e))?;
+  return Ok(trim_trailing_lf(&out));
+}
+
+fn cmd_export_metrics(argv: &List<String>) -> Result<String, CliErr>
+  intent "記録と任意のケースから argus-observe 契約の NDJSON メトリクスを出力する"
+  requires none
+  ensures none
+  effects fs.read
+{
+  let ledger_path = req_flag(&argv, &"--ledger", "missing --ledger")?;
+  let ts = req_flag(&argv, &"--ts", "missing --ts")?;
+  let ledger_bytes = read_ledger_or_empty(&ledger_path, max_ledger_file_bytes())?;
+  let mut out = ledger_to_observe_metrics(&ledger_bytes, &ts).map_err(|e| map_obs_err(&e))?;
+  match find_flag(&argv, &"--case") {
+    Some(case_path) => {
+      let case_bytes = fs.read_bytes(&Path.new(&case_path), max_case_bytes()).map_err(|e| err2("failed to read case"))?;
+      let c = parse_case(&case_bytes).map_err(|e| map_pipe_err(&e))?;
+      let mut cases = List.new();
+      cases.push(c);
+      let cm = cases_to_observe_metrics(&cases, &ts).map_err(|e| map_obs_err(&e))?;
+      let _ = append_bytes(&mut out, &cm);
+    }
+    None => {}
+  }
+  return Ok(trim_trailing_lf(&out));
+}
+
+fn cmd_export_pattern(argv: &List<String>) -> Result<String, CliErr>
+  intent "再現済みケースから argus-observe 引き渡し用の弱点パターン JSON を出力する"
+  requires none
+  ensures none
+  effects fs.read
+{
+  let case_path = req_flag(&argv, &"--case", "missing --case")?;
+  let kind = req_flag(&argv, &"--pattern-kind", "missing --pattern-kind")?;
+  let hint = req_flag(&argv, &"--detection-hint", "missing --detection-hint")?;
+  let ts = req_flag(&argv, &"--ts", "missing --ts")?;
+  let case_bytes = fs.read_bytes(&Path.new(&case_path), max_case_bytes()).map_err(|e| err2("failed to read case"))?;
+  let c = parse_case(&case_bytes).map_err(|e| map_pipe_err(&e))?;
+  let out = build_weakness_pattern(&c, &kind, &hint, &ts).map_err(|e| map_obs_err(&e))?;
+  return Ok(trim_trailing_lf(&out));
+}
+
+fn cmd_orchestra_status(argv: &List<String>) -> Result<String, CliErr>
+  intent "orchestra 向けの読み取り専用状態表示 JSON を出力する"
+  requires none
+  ensures none
+  effects fs.read
+{
+  let ledger_path = req_flag(&argv, &"--ledger", "missing --ledger")?;
+  let ts = req_flag(&argv, &"--ts", "missing --ts")?;
+  let ledger_bytes = read_ledger_or_empty(&ledger_path, max_ledger_file_bytes())?;
+  let mut cases = List.new();
+  match find_flag(&argv, &"--case") {
+    Some(case_path) => {
+      let case_bytes = fs.read_bytes(&Path.new(&case_path), max_case_bytes()).map_err(|e| err2("failed to read case"))?;
+      let c = parse_case(&case_bytes).map_err(|e| map_pipe_err(&e))?;
+      cases.push(c);
+    }
+    None => {}
+  }
+  let out = build_orchestra_status(&cases, &ledger_bytes, &ts).map_err(|e| map_obs_err(&e))?;
+  return Ok(trim_trailing_lf(&out));
+}
+
 fn dispatch(argv: &List<String>) -> Result<String, CliErr>
   intent "サブコマンドを振り分ける"
   requires none
@@ -540,7 +659,19 @@ fn dispatch(argv: &List<String>) -> Result<String, CliErr>
   if cmd == "status" {
     return cmd_status(&argv);
   }
-  return Err(err2("usage: seer-preempt <scope-check|explore|reproduce|file-issue|propose-fix|review|finalize-pr|status> ..."));
+  if cmd == "export-logs" {
+    return cmd_export_logs(&argv);
+  }
+  if cmd == "export-metrics" {
+    return cmd_export_metrics(&argv);
+  }
+  if cmd == "export-pattern" {
+    return cmd_export_pattern(&argv);
+  }
+  if cmd == "orchestra-status" {
+    return cmd_orchestra_status(&argv);
+  }
+  return Err(err2("usage: seer-preempt <scope-check|explore|reproduce|file-issue|propose-fix|review|finalize-pr|status|export-logs|export-metrics|export-pattern|orchestra-status> ..."));
 }
 
 pub fn run(argv: &List<String>) -> Int
