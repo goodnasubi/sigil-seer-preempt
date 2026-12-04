@@ -85,6 +85,23 @@ fn test_log_contract() -> Result<Int, Int>
   if is_rfc3339_utc(&"2026-12-05T03:50:00+09:00") {
     return Err(103);
   }
+  // 年月日・時分秒の範囲外を拒否し、閏年 2/29 を受理すること
+  if is_rfc3339_utc(&"2026-99-99T99:99:99Z") || is_rfc3339_utc(&"2026-02-29T00:00:00Z") || is_rfc3339_utc(&"2026-04-31T00:00:00Z") {
+    return Err(114);
+  }
+  if is_rfc3339_utc(&"2026-12-05T24:00:00Z") || is_rfc3339_utc(&"2026-12-05T00:60:00Z") || is_rfc3339_utc(&"2026-12-05T00:00:60Z") {
+    return Err(115);
+  }
+  if !is_rfc3339_utc(&"2024-02-29T23:59:59Z") {
+    return Err(116);
+  }
+  // 不正な ledger タイムスタンプ（2026-99-99T99:99:99Z）は fallback_ts_utc へフォールバックすること
+  let bad_ts_rec = new_record("2026-99-99T99:99:99Z", "agy", "explore", "goodnasubi/sigil-mock-target", "allow", "ok");
+  let bad_ts_led = append_record(&Bytes.new(), &bad_ts_rec).map_err(|e| 117)?;
+  let fb_logs = ledger_to_observe_logs(&bad_ts_led, &"2026-12-05T04:00:00Z").map_err(|e| 118)?;
+  if has_substr(&fb_logs, &"2026-99-99T99:99:99Z") || !has_substr(&fb_logs, &"\"ts\":\"2026-12-05T04:00:00Z\"") {
+    return Err(119);
+  }
   let bad_ts = encode_log_line(&"not-a-ts", &"INFO", &"ok", &"explore", &"allow", &"explore");
   let c1 = match bad_ts {
     Ok(_) => 0,
@@ -281,6 +298,20 @@ fn test_pattern_and_orchestra() -> Result<Int, Int>
   let pat_sec = build_weakness_pattern(&p2.case_record, &"info_disclosure", &"leak Bearer topsecret123", &"2026-12-05T03:57:00Z").map_err(|e| 413)?;
   if has_substr(&pat_sec, &"topsecret123") || !has_substr(&pat_sec, &"\"detection_hint\":\"[REDACTED]\"") {
     return Err(414);
+  }
+  // マルチバイト UTF-8（'あ' × 86 = 258 バイト）が 256 バイト上限で文字境界を保って切り詰められ、[REDACTED] にならないこと
+  let mut jp_bytes = Bytes.new();
+  let mut ji = 0;
+  while ji < 86 {
+    jp_bytes.push(227);
+    jp_bytes.push(129);
+    jp_bytes.push(130);
+    ji = ji + 1;
+  }
+  let jp_hint = jp_bytes.to_string_utf8().unwrap_or("");
+  let pat_jp = build_weakness_pattern(&p2.case_record, &"bounds_error", &jp_hint, &"2026-12-05T03:57:00Z").map_err(|e| 426)?;
+  if has_substr(&pat_jp, &"[REDACTED]") || !has_substr(&pat_jp, &"\"detection_hint\":\"あああ") {
+    return Err(427);
   }
 
   let mut cases = List.new();

@@ -121,8 +121,41 @@ fn to_lower_ascii(c: Int) -> Int
   return c;
 }
 
+fn parse_2digits(b: &Bytes, pos: Int) -> Int
+  intent "2 桁の ASCII 数字を整数へ変換する"
+  requires pos >= 0
+  ensures none
+  effects none
+{
+  let d1 = b.get(pos).unwrap_or(48) - 48;
+  let d2 = b.get(pos + 1).unwrap_or(48) - 48;
+  return d1 * 10 + d2;
+}
+
+fn days_in_month(year: Int, month: Int) -> Int
+  intent "指定した年・月の日数（閏年対応）を返す"
+  requires none
+  ensures none
+  effects none
+{
+  if month == 1 || month == 3 || month == 5 || month == 7 || month == 8 || month == 10 || month == 12 {
+    return 31;
+  }
+  if month == 4 || month == 6 || month == 9 || month == 11 {
+    return 30;
+  }
+  if month == 2 {
+    let leap = (year % 4 == 0 && year % 100 != 0) || year % 400 == 0;
+    return match leap {
+      true => 29,
+      false => 28,
+    };
+  }
+  return 0;
+}
+
 pub fn is_rfc3339_utc(s: &String) -> Bool
-  intent "UTC の RFC 3339 タイムスタンプ（YYYY-MM-DDTHH:MM:SS[.frac]Z）か"
+  intent "UTC の RFC 3339 タイムスタンプ（YYYY-MM-DDTHH:MM:SS[.frac]Z、年月日・時分秒の範囲を含む）か"
   requires none
   ensures none
   effects none
@@ -160,6 +193,28 @@ pub fn is_rfc3339_utc(s: &String) -> Bool
     return false;
   }
   if !is_digit(b.get(17).unwrap_or(0)) || !is_digit(b.get(18).unwrap_or(0)) {
+    return false;
+  }
+  let year = parse_2digits(&b, 0) * 100 + parse_2digits(&b, 2);
+  let month = parse_2digits(&b, 5);
+  let day = parse_2digits(&b, 8);
+  let hour = parse_2digits(&b, 11);
+  let minute = parse_2digits(&b, 14);
+  let second = parse_2digits(&b, 17);
+  if month < 1 || month > 12 {
+    return false;
+  }
+  let max_day = days_in_month(year, month);
+  if day < 1 || day > max_day {
+    return false;
+  }
+  if hour < 0 || hour > 23 {
+    return false;
+  }
+  if minute < 0 || minute > 59 {
+    return false;
+  }
+  if second < 0 || second > 59 {
     return false;
   }
   if n == 20 {
@@ -270,8 +325,29 @@ pub fn contains_secret(s: &String) -> Bool
   return false;
 }
 
+fn utf8_char_len(lead: Int) -> Int
+  intent "UTF-8 先頭バイトから文字のバイト長（1〜4）を返す"
+  requires none
+  ensures 1 <= result && result <= 4
+  effects none
+{
+  if lead < 128 {
+    return 1;
+  }
+  if lead >= 192 && lead <= 223 {
+    return 2;
+  }
+  if lead >= 224 && lead <= 239 {
+    return 3;
+  }
+  if lead >= 240 && lead <= 247 {
+    return 4;
+  }
+  return 1;
+}
+
 pub fn sanitize_single_line(s: &String, max_bytes: Int) -> String
-  intent "秘密情報を伏せ、改行・制御文字を空白へ置換し、上限バイト数以内へ整える"
+  intent "秘密情報を伏せ、改行・制御文字を空白へ置換し、UTF-8 文字境界を保ったまま上限バイト数以内へ整える"
   requires max_bytes > 0
   ensures none
   effects none
@@ -283,16 +359,28 @@ pub fn sanitize_single_line(s: &String, max_bytes: Int) -> String
   let n = b.byte_len();
   let mut out = Bytes.new();
   let mut i = 0;
-  while i < n && out.byte_len() < max_bytes {
+  while i < n {
     let c = b.get(i).unwrap_or(0);
-    if c == 10 || c == 13 || c == 9 {
-      out.push(32);
-    } else if c < 32 || c == 127 {
-      out.push(63);
+    let clen = utf8_char_len(c);
+    if out.byte_len() + clen > max_bytes || i + clen > n {
+      i = n;
+    } else if clen == 1 {
+      if c == 10 || c == 13 || c == 9 {
+        out.push(32);
+      } else if c < 32 || c == 127 {
+        out.push(63);
+      } else {
+        out.push(c);
+      }
+      i = i + 1;
     } else {
-      out.push(c);
+      let mut k = 0;
+      while k < clen {
+        out.push(b.get(i + k).unwrap_or(0));
+        k = k + 1;
+      }
+      i = i + clen;
     }
-    i = i + 1;
   }
   return out.to_string_utf8().unwrap_or("[REDACTED]");
 }
