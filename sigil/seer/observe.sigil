@@ -385,7 +385,11 @@ pub fn sanitize_single_line(s: &String, max_bytes: Int) -> String
       i = i + clen;
     }
   }
-  return out.to_string_utf8().unwrap_or("[REDACTED]");
+  let res = out.to_string_utf8().unwrap_or("[REDACTED]");
+  if contains_secret(&res) {
+    return "[REDACTED]";
+  }
+  return res;
 }
 
 pub fn is_valid_level(level: &String) -> Bool

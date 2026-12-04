@@ -177,6 +177,12 @@ fn test_secret_non_emission() -> Result<Int, Int>
   if !has_substr(&line, &"\"msg\":\"[REDACTED]\"") {
     return Err(208);
   }
+  // タブ等の空白正規化後に "Bearer " になる入力も [REDACTED] に伏せられること
+  let tab_secret = "auth Bearer\tabc123";
+  let tab_line = encode_log_line(&"2026-12-05T03:50:00Z", &"ERROR", &tab_secret, &"reproduce", &"deny", &"reproduce").map_err(|e| 213)?;
+  if has_substr(&tab_line, &"abc123") || !has_substr(&tab_line, &"\"msg\":\"[REDACTED]\"") {
+    return Err(214);
+  }
   let r1 = new_record("2026-12-05T03:50:00Z", "agy", "reproduce", "goodnasubi/sigil-mock-target", "deny", "rejected token=sk-live-999999");
   let led = append_record(&Bytes.new(), &r1).map_err(|e| 209)?;
   let logs = ledger_to_observe_logs(&led, &"2026-12-05T03:50:00Z").map_err(|e| 210)?;
