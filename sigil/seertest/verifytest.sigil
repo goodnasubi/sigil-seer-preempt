@@ -370,6 +370,30 @@ fn group4_isolation_loopholes_r() -> Result<Int, Int>
   if r5c != 5 {
     return Err(40015);
   }
+  // 4-6: 台帳が上限に達して追記できない状態でも stop_by_human・destroy_sandbox・record_trial 上限超過が fail closed に停止遷移する
+  let limits6 = new_limits(1, 1000, 4096);
+  let mut sb_full1 = create_sandbox(&scope, "sb-6a", "hyp-6a", "agy", "goodnasubi/sigil", "mock:cred-1", limits6, "2026-12-05T06:00:00+09:00").map_err(|e| 40016)?;
+  sb_full1.ledger = repeat_byte(97, max_ledger_bytes());
+  let r6a = match record_trial(&mut sb_full1, 2000, 0, &"2026-12-05T06:00:01+09:00") {
+    Ok(_) => 0,
+    Err(e) => isolation_error_code(&e),
+  };
+  if r6a != 9 {
+    return Err(40017);
+  }
+  let _ = destroy_sandbox(&mut sb_full1, &"owner", &"2026-12-05T06:00:02+09:00").map_err(|e| 40018)?;
+  let r6b = match record_trial(&mut sb_full1, 1, 1, &"2026-12-05T06:00:03+09:00") {
+    Ok(_) => 0,
+    Err(e) => isolation_error_code(&e),
+  };
+  if r6b != 5 {
+    return Err(40019);
+  }
+  let limits7 = new_limits(5, 1000, 4096);
+  let mut sb_full2 = create_sandbox(&scope, "sb-6b", "hyp-6b", "agy", "goodnasubi/sigil", "mock:cred-1", limits7, "2026-12-05T06:00:00+09:00").map_err(|e| 40020)?;
+  sb_full2.ledger = repeat_byte(97, max_ledger_bytes());
+  let _ = stop_by_human(&mut sb_full2, &"owner", &"emergency stop", &"2026-12-05T06:00:01+09:00").map_err(|e| 40021)?;
+  let _ = destroy_sandbox(&mut sb_full2, &"owner", &"2026-12-05T06:00:02+09:00").map_err(|e| 40022)?;
   return Ok(0);
 }
 
