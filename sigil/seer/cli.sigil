@@ -148,16 +148,51 @@ fn parse_nat_arg(s: &String) -> Option<Int>
   return Some(acc);
 }
 
-fn read_or_empty(path: &String, limit: Int) -> Bytes
-  intent "ファイルがあれば読み込み、なければ空の Bytes を返す（追記専用記録の初回用）"
+fn read_ledger_or_empty(path: &String, limit: Int) -> Result<Bytes, CliErr>
+  intent "追記専用記録を読み込む。ファイルが存在しない場合のみ空の Bytes を返し、それ以外の読み取り失敗はエラーを返す"
   requires limit > 0
   ensures none
   effects fs.read
 {
   return match fs.read_bytes(&Path.new(&path), limit) {
-    Ok(b) => b,
-    Err(_) => Bytes.new(),
+    Ok(b) => Ok(b),
+    Err(e) => match e {
+      BinaryIoError.Io(io) => match io {
+        IoError.NotFound(_) => Ok(Bytes.new()),
+        _ => Err(err2("failed to read ledger")),
+      },
+      _ => Err(err2("failed to read ledger")),
+    },
   };
+}
+
+fn commit_case_and_ledger(case_path: &String, prev_case: Option<Bytes>, next_case: &Bytes, ledger_path: &String, next_ledger: &Bytes) -> Result<Int, CliErr>
+  intent "ケースと追記専用記録を書き込む。記録の書き込みに失敗した場合はケースを元へ戻す"
+  requires none
+  ensures none
+  effects fs
+{
+  let cp = Path.new(&case_path);
+  let lp = Path.new(&ledger_path);
+  let _ = fs.write_bytes(&cp, &next_case, max_case_bytes()).map_err(|e| err2("failed to write case"))?;
+  match fs.write_bytes(&lp, &next_ledger, max_ledger_file_bytes()) {
+    Ok(_) => {
+      return Ok(0);
+    }
+    Err(_) => {
+      let _ = match prev_case {
+        Some(prev) => match fs.write_bytes(&cp, &prev, max_case_bytes()) {
+          Ok(_) => 0,
+          Err(_) => 1,
+        },
+        None => match fs.remove_file(&cp) {
+          Ok(_) => 0,
+          Err(_) => 1,
+        },
+      };
+      return Err(err2("failed to write ledger"));
+    }
+  }
 }
 
 fn cmd_scope_check(argv: &List<String>) -> Result<String, CliErr>
@@ -196,11 +231,10 @@ fn cmd_explore(argv: &List<String>) -> Result<String, CliErr>
   let scope_bytes = fs.read_bytes(&Path.new(&scope_path), max_scope_bytes()).map_err(|e| err2("failed to read scope"))?;
   let scope = parse_scope(&scope_bytes).map_err(|e| err1("invalid scope"))?;
   let req_bytes = fs.read_bytes(&Path.new(&req_path), max_request_bytes()).map_err(|e| err2("failed to read request"))?;
-  let ledger_bytes = read_or_empty(&ledger_path, max_ledger_file_bytes());
+  let ledger_bytes = read_ledger_or_empty(&ledger_path, max_ledger_file_bytes())?;
   let out = step_explore(&scope, &req_bytes, &ledger_bytes, actor, case_id, commit_sha, summary, timestamp).map_err(|e| map_pipe_err(&e))?;
   let case_json = serialize_case(&out.case_record);
-  let _ = fs.write_bytes(&Path.new(&case_path), &case_json, max_case_bytes()).map_err(|e| err2("failed to write case"))?;
-  let _ = fs.write_bytes(&Path.new(&ledger_path), &out.ledger, max_ledger_file_bytes()).map_err(|e| err2("failed to write ledger"))?;
+  let _ = commit_case_and_ledger(&case_path, None, &case_json, &ledger_path, &out.ledger)?;
   return Ok(stage_name(&out.case_record.stage));
 }
 
@@ -234,12 +268,11 @@ fn cmd_reproduce(argv: &List<String>) -> Result<String, CliErr>
   let scope = parse_scope(&scope_bytes).map_err(|e| err1("invalid scope"))?;
   let case_bytes = fs.read_bytes(&Path.new(&case_path), max_case_bytes()).map_err(|e| err2("failed to read case"))?;
   let c = parse_case(&case_bytes).map_err(|e| map_pipe_err(&e))?;
-  let ledger_bytes = read_or_empty(&ledger_path, max_ledger_file_bytes());
+  let ledger_bytes = read_ledger_or_empty(&ledger_path, max_ledger_file_bytes())?;
   let limits = new_limits(max_attempts, max_elapsed, max_output);
   let out = step_reproduce(&scope, &c, &ledger_bytes, actor, sandbox_id, credential, limits, reproduced, elapsed_ms, output_bytes, observed, timestamp).map_err(|e| map_pipe_err(&e))?;
   let case_json = serialize_case(&out.case_record);
-  let _ = fs.write_bytes(&Path.new(&case_path), &case_json, max_case_bytes()).map_err(|e| err2("failed to write case"))?;
-  let _ = fs.write_bytes(&Path.new(&ledger_path), &out.ledger, max_ledger_file_bytes()).map_err(|e| err2("failed to write ledger"))?;
+  let _ = commit_case_and_ledger(&case_path, Some(case_bytes), &case_json, &ledger_path, &out.ledger)?;
   return Ok(stage_name(&out.case_record.stage));
 }
 
@@ -260,11 +293,10 @@ fn cmd_file_issue(argv: &List<String>) -> Result<String, CliErr>
   let case_bytes = fs.read_bytes(&Path.new(&case_path), max_case_bytes()).map_err(|e| err2("failed to read case"))?;
   let c = parse_case(&case_bytes).map_err(|e| map_pipe_err(&e))?;
   let issue_bytes = fs.read_bytes(&Path.new(&issue_path), max_issue_bytes()).map_err(|e| err2("failed to read issue"))?;
-  let ledger_bytes = read_or_empty(&ledger_path, max_ledger_file_bytes());
+  let ledger_bytes = read_ledger_or_empty(&ledger_path, max_ledger_file_bytes())?;
   let out = step_file_issue(&scope, &c, &issue_bytes, &ledger_bytes, actor, timestamp).map_err(|e| map_pipe_err(&e))?;
   let case_json = serialize_case(&out.case_record);
-  let _ = fs.write_bytes(&Path.new(&case_path), &case_json, max_case_bytes()).map_err(|e| err2("failed to write case"))?;
-  let _ = fs.write_bytes(&Path.new(&ledger_path), &out.ledger, max_ledger_file_bytes()).map_err(|e| err2("failed to write ledger"))?;
+  let _ = commit_case_and_ledger(&case_path, Some(case_bytes), &case_json, &ledger_path, &out.ledger)?;
   return Ok(stage_name(&out.case_record.stage));
 }
 
@@ -284,11 +316,10 @@ fn cmd_propose_fix(argv: &List<String>) -> Result<String, CliErr>
   let timestamp = req_flag(&argv, &"--timestamp", "missing --timestamp")?;
   let case_bytes = fs.read_bytes(&Path.new(&case_path), max_case_bytes()).map_err(|e| err2("failed to read case"))?;
   let c = parse_case(&case_bytes).map_err(|e| map_pipe_err(&e))?;
-  let ledger_bytes = read_or_empty(&ledger_path, max_ledger_file_bytes());
+  let ledger_bytes = read_ledger_or_empty(&ledger_path, max_ledger_file_bytes())?;
   let out = step_propose_fix(&c, &ledger_bytes, actor, &fixer_lineage, branch, summary, timestamp).map_err(|e| map_pipe_err(&e))?;
   let case_json = serialize_case(&out.case_record);
-  let _ = fs.write_bytes(&Path.new(&case_path), &case_json, max_case_bytes()).map_err(|e| err2("failed to write case"))?;
-  let _ = fs.write_bytes(&Path.new(&ledger_path), &out.ledger, max_ledger_file_bytes()).map_err(|e| err2("failed to write ledger"))?;
+  let _ = commit_case_and_ledger(&case_path, Some(case_bytes), &case_json, &ledger_path, &out.ledger)?;
   return Ok(stage_name(&out.case_record.stage));
 }
 
@@ -309,11 +340,10 @@ fn cmd_review(argv: &List<String>) -> Result<String, CliErr>
   let timestamp = req_flag(&argv, &"--timestamp", "missing --timestamp")?;
   let case_bytes = fs.read_bytes(&Path.new(&case_path), max_case_bytes()).map_err(|e| err2("failed to read case"))?;
   let c = parse_case(&case_bytes).map_err(|e| map_pipe_err(&e))?;
-  let ledger_bytes = read_or_empty(&ledger_path, max_ledger_file_bytes());
+  let ledger_bytes = read_ledger_or_empty(&ledger_path, max_ledger_file_bytes())?;
   let out = step_review(&c, &ledger_bytes, actor, &reviewer_lineage, approved, comment, timestamp).map_err(|e| map_pipe_err(&e))?;
   let case_json = serialize_case(&out.case_record);
-  let _ = fs.write_bytes(&Path.new(&case_path), &case_json, max_case_bytes()).map_err(|e| err2("failed to write case"))?;
-  let _ = fs.write_bytes(&Path.new(&ledger_path), &out.ledger, max_ledger_file_bytes()).map_err(|e| err2("failed to write ledger"))?;
+  let _ = commit_case_and_ledger(&case_path, Some(case_bytes), &case_json, &ledger_path, &out.ledger)?;
   return Ok(stage_name(&out.case_record.stage));
 }
 
@@ -330,11 +360,10 @@ fn cmd_finalize_pr(argv: &List<String>) -> Result<String, CliErr>
   let timestamp = req_flag(&argv, &"--timestamp", "missing --timestamp")?;
   let case_bytes = fs.read_bytes(&Path.new(&case_path), max_case_bytes()).map_err(|e| err2("failed to read case"))?;
   let c = parse_case(&case_bytes).map_err(|e| map_pipe_err(&e))?;
-  let ledger_bytes = read_or_empty(&ledger_path, max_ledger_file_bytes());
+  let ledger_bytes = read_ledger_or_empty(&ledger_path, max_ledger_file_bytes())?;
   let out = step_finalize_pr(&c, &ledger_bytes, actor, pr_title, timestamp).map_err(|e| map_pipe_err(&e))?;
   let case_json = serialize_case(&out.case_record);
-  let _ = fs.write_bytes(&Path.new(&case_path), &case_json, max_case_bytes()).map_err(|e| err2("failed to write case"))?;
-  let _ = fs.write_bytes(&Path.new(&ledger_path), &out.ledger, max_ledger_file_bytes()).map_err(|e| err2("failed to write ledger"))?;
+  let _ = commit_case_and_ledger(&case_path, Some(case_bytes), &case_json, &ledger_path, &out.ledger)?;
   return Ok(stage_name(&out.case_record.stage));
 }
 

@@ -248,6 +248,7 @@ pub struct CaseRecord {
   reproduced: Bool,
   isolated_env: String,
   observed_result: String,
+  sandbox_evidence: String,
   issue_validated: Bool,
   issue_severity: String,
   issue_disclosure: String,
@@ -309,6 +310,8 @@ pub fn serialize_case(c: &CaseRecord) -> Bytes
   let _ = append_json_string(&mut out, &c.isolated_env);
   let _ = append_str(&mut out, &",\"observed_result\":");
   let _ = append_json_string(&mut out, &c.observed_result);
+  let _ = append_str(&mut out, &",\"sandbox_evidence\":");
+  let _ = append_json_string(&mut out, &c.sandbox_evidence);
   let _ = append_str(&mut out, &",\"issue_validated\":");
   let _ = append_bool(&mut out, c.issue_validated);
   let _ = append_str(&mut out, &",\"issue_severity\":");
@@ -345,7 +348,7 @@ pub fn parse_case(data: &Bytes) -> Result<CaseRecord, PipelineError>
 {
   let v = parse_json(&data, max_case_bytes()).map_err(|e| PipelineError.InvalidInput)?;
   let fields = object_fields(&v, v.root()).ok_or(PipelineError.InvalidInput)?;
-  let expected = "version,case_id,target_repo,commit_sha,hypothesis_summary,stage,reproduced,isolated_env,observed_result,issue_validated,issue_severity,issue_disclosure,fix_lineage,fix_branch,reviewer_lineage,review_approved,pr_title";
+  let expected = "version,case_id,target_repo,commit_sha,hypothesis_summary,stage,reproduced,isolated_env,observed_result,sandbox_evidence,issue_validated,issue_severity,issue_disclosure,fix_lineage,fix_branch,reviewer_lineage,review_approved,pr_title";
   if !keys_exactly(&fields, &expected) {
     return Err(PipelineError.InvalidInput);
   }
@@ -362,6 +365,7 @@ pub fn parse_case(data: &Bytes) -> Result<CaseRecord, PipelineError>
   let reproduced = bool_field(&v, &fields, &"reproduced").ok_or(PipelineError.InvalidInput)?;
   let isolated_env = str_field(&v, &fields, &"isolated_env").ok_or(PipelineError.InvalidInput)?;
   let observed_result = str_field(&v, &fields, &"observed_result").ok_or(PipelineError.InvalidInput)?;
+  let sandbox_evidence = str_field(&v, &fields, &"sandbox_evidence").ok_or(PipelineError.InvalidInput)?;
   let issue_validated = bool_field(&v, &fields, &"issue_validated").ok_or(PipelineError.InvalidInput)?;
   let issue_severity = str_field(&v, &fields, &"issue_severity").ok_or(PipelineError.InvalidInput)?;
   let issue_disclosure = str_field(&v, &fields, &"issue_disclosure").ok_or(PipelineError.InvalidInput)?;
@@ -381,7 +385,7 @@ pub fn parse_case(data: &Bytes) -> Result<CaseRecord, PipelineError>
   if !is_nonempty_single_line(&case_id, 64) || !is_nonempty_single_line(&target_repo, 256) || !is_lower_hex_40(&commit_sha) {
     return Err(PipelineError.InvalidInput);
   }
-  return Ok(CaseRecord { case_id: case_id, target_repo: target_repo, commit_sha: commit_sha, hypothesis_summary: hypothesis_summary, stage: stage, reproduced: reproduced, isolated_env: isolated_env, observed_result: observed_result, issue_validated: issue_validated, issue_severity: issue_severity, issue_disclosure: issue_disclosure, fix_lineage: fix_lineage, fix_branch: fix_branch, reviewer_lineage: reviewer_lineage, review_approved: review_approved, pr_title: pr_title });
+  return Ok(CaseRecord { case_id: case_id, target_repo: target_repo, commit_sha: commit_sha, hypothesis_summary: hypothesis_summary, stage: stage, reproduced: reproduced, isolated_env: isolated_env, observed_result: observed_result, sandbox_evidence: sandbox_evidence, issue_validated: issue_validated, issue_severity: issue_severity, issue_disclosure: issue_disclosure, fix_lineage: fix_lineage, fix_branch: fix_branch, reviewer_lineage: reviewer_lineage, review_approved: review_approved, pr_title: pr_title });
 }
 
 fn append_log(ledger: &Bytes, timestamp: &String, actor: &String, action: &String, target: &String, outcome: &String, reason: &String) -> Result<Bytes, PipelineError>
@@ -413,7 +417,7 @@ pub fn step_explore(scope: &AuditScope, request_bytes: &Bytes, ledger: &Bytes, a
   }
   let target_repo = req.target;
   let next_ledger = append_log(&ledger, &timestamp, &actor, &"explore", &target_repo, &"allow", &"hypothesis recorded within allowed scope")?;
-  let rec = CaseRecord { case_id: case_id, target_repo: target_repo, commit_sha: commit_sha, hypothesis_summary: summary, stage: Stage.Explore, reproduced: false, isolated_env: "", observed_result: "", issue_validated: false, issue_severity: "", issue_disclosure: "", fix_lineage: None, fix_branch: "", reviewer_lineage: None, review_approved: false, pr_title: "" };
+  let rec = CaseRecord { case_id: case_id, target_repo: target_repo, commit_sha: commit_sha, hypothesis_summary: summary, stage: Stage.Explore, reproduced: false, isolated_env: "", observed_result: "", sandbox_evidence: "", issue_validated: false, issue_severity: "", issue_disclosure: "", fix_lineage: None, fix_branch: "", reviewer_lineage: None, review_approved: false, pr_title: "" };
   return Ok(StepOutcome { case_record: rec, ledger: next_ledger });
 }
 
@@ -431,13 +435,14 @@ pub fn step_reproduce(scope: &AuditScope, c: &CaseRecord, ledger: &Bytes, actor:
   let mut sb = create_sandbox(&scope, sandbox_id.clone(), c.case_id.clone(), actor.clone(), c.target_repo.clone(), credential_label, limits, timestamp.clone()).map_err(|e| PipelineError.IsolationFailed)?;
   let _ = check_operation(&mut sb, &OperationKind.SandboxLocal, &"reproduce hypothesis in isolated sandbox", &timestamp).map_err(|e| PipelineError.IsolationFailed)?;
   let _ = record_trial(&mut sb, elapsed_ms, output_bytes, &timestamp).map_err(|e| PipelineError.IsolationFailed)?;
-  let _ = destroy_sandbox(&mut sb, &actor, &timestamp).map_err(|e| PipelineError.IsolationFailed)?;
+  let evidence_bytes = destroy_sandbox(&mut sb, &actor, &timestamp).map_err(|e| PipelineError.IsolationFailed)?;
+  let sandbox_evidence = evidence_bytes.to_string_utf8().map_err(|e| PipelineError.IsolationFailed)?;
   let reason = match reproduced {
     true => "reproduced in isolated sandbox; evidence preserved",
     false => "not reproduced in isolated sandbox; hypothesis not eligible for issue",
   };
   let next_ledger = append_log(&ledger, &timestamp, &actor, &"reproduce", &c.target_repo, &"allow", &reason)?;
-  let rec = CaseRecord { case_id: c.case_id.clone(), target_repo: c.target_repo.clone(), commit_sha: c.commit_sha.clone(), hypothesis_summary: c.hypothesis_summary.clone(), stage: next_wf.stage, reproduced: next_wf.reproduced, isolated_env: sandbox_id, observed_result: observed_result, issue_validated: false, issue_severity: "", issue_disclosure: "", fix_lineage: None, fix_branch: "", reviewer_lineage: None, review_approved: false, pr_title: "" };
+  let rec = CaseRecord { case_id: c.case_id.clone(), target_repo: c.target_repo.clone(), commit_sha: c.commit_sha.clone(), hypothesis_summary: c.hypothesis_summary.clone(), stage: next_wf.stage, reproduced: next_wf.reproduced, isolated_env: sandbox_id, observed_result: observed_result, sandbox_evidence: sandbox_evidence, issue_validated: false, issue_severity: "", issue_disclosure: "", fix_lineage: None, fix_branch: "", reviewer_lineage: None, review_approved: false, pr_title: "" };
   return Ok(StepOutcome { case_record: rec, ledger: next_ledger });
 }
 
@@ -460,7 +465,7 @@ pub fn step_file_issue(scope: &AuditScope, c: &CaseRecord, issue_bytes: &Bytes, 
   }
   let next_wf = file_issue(&wf, &Role.Verifier, true).map_err(|e| map_workflow_error(&e))?;
   let next_ledger = append_log(&ledger, &timestamp, &actor, &"file_issue", &c.target_repo, &"allow", &"issue validated with reproduction evidence")?;
-  let rec = CaseRecord { case_id: c.case_id.clone(), target_repo: c.target_repo.clone(), commit_sha: c.commit_sha.clone(), hypothesis_summary: c.hypothesis_summary.clone(), stage: next_wf.stage, reproduced: true, isolated_env: c.isolated_env.clone(), observed_result: c.observed_result.clone(), issue_validated: true, issue_severity: report.severity, issue_disclosure: report.disclosure, fix_lineage: None, fix_branch: "", reviewer_lineage: None, review_approved: false, pr_title: "" };
+  let rec = CaseRecord { case_id: c.case_id.clone(), target_repo: c.target_repo.clone(), commit_sha: c.commit_sha.clone(), hypothesis_summary: c.hypothesis_summary.clone(), stage: next_wf.stage, reproduced: true, isolated_env: c.isolated_env.clone(), observed_result: c.observed_result.clone(), sandbox_evidence: c.sandbox_evidence.clone(), issue_validated: true, issue_severity: report.severity, issue_disclosure: report.disclosure, fix_lineage: None, fix_branch: "", reviewer_lineage: None, review_approved: false, pr_title: "" };
   return Ok(StepOutcome { case_record: rec, ledger: next_ledger });
 }
 
@@ -476,7 +481,7 @@ pub fn step_propose_fix(c: &CaseRecord, ledger: &Bytes, actor: String, fixer_lin
   let wf = to_audit_case(&c);
   let next_wf = propose_fix(&wf, &Role.Fixer, &fixer_lineage).map_err(|e| map_workflow_error(&e))?;
   let next_ledger = append_log(&ledger, &timestamp, &actor, &"propose_fix", &c.target_repo, &"allow", &"fix proposal recorded")?;
-  let rec = CaseRecord { case_id: c.case_id.clone(), target_repo: c.target_repo.clone(), commit_sha: c.commit_sha.clone(), hypothesis_summary: c.hypothesis_summary.clone(), stage: next_wf.stage, reproduced: true, isolated_env: c.isolated_env.clone(), observed_result: c.observed_result.clone(), issue_validated: true, issue_severity: c.issue_severity.clone(), issue_disclosure: c.issue_disclosure.clone(), fix_lineage: next_wf.fix_lineage, fix_branch: fix_branch, reviewer_lineage: None, review_approved: false, pr_title: "" };
+  let rec = CaseRecord { case_id: c.case_id.clone(), target_repo: c.target_repo.clone(), commit_sha: c.commit_sha.clone(), hypothesis_summary: c.hypothesis_summary.clone(), stage: next_wf.stage, reproduced: true, isolated_env: c.isolated_env.clone(), observed_result: c.observed_result.clone(), sandbox_evidence: c.sandbox_evidence.clone(), issue_validated: true, issue_severity: c.issue_severity.clone(), issue_disclosure: c.issue_disclosure.clone(), fix_lineage: next_wf.fix_lineage, fix_branch: fix_branch, reviewer_lineage: None, review_approved: false, pr_title: "" };
   return Ok(StepOutcome { case_record: rec, ledger: next_ledger });
 }
 
@@ -492,7 +497,7 @@ pub fn step_review(c: &CaseRecord, ledger: &Bytes, actor: String, reviewer_linea
   let wf = to_audit_case(&c);
   let next_wf = approve_review(&wf, &Role.Reviewer, &reviewer_lineage, approved).map_err(|e| map_workflow_error(&e))?;
   let next_ledger = append_log(&ledger, &timestamp, &actor, &"review", &c.target_repo, &"allow", &"approved by separate lineage reviewer")?;
-  let rec = CaseRecord { case_id: c.case_id.clone(), target_repo: c.target_repo.clone(), commit_sha: c.commit_sha.clone(), hypothesis_summary: c.hypothesis_summary.clone(), stage: next_wf.stage, reproduced: true, isolated_env: c.isolated_env.clone(), observed_result: c.observed_result.clone(), issue_validated: true, issue_severity: c.issue_severity.clone(), issue_disclosure: c.issue_disclosure.clone(), fix_lineage: next_wf.fix_lineage, fix_branch: c.fix_branch.clone(), reviewer_lineage: next_wf.reviewer_lineage, review_approved: true, pr_title: "" };
+  let rec = CaseRecord { case_id: c.case_id.clone(), target_repo: c.target_repo.clone(), commit_sha: c.commit_sha.clone(), hypothesis_summary: c.hypothesis_summary.clone(), stage: next_wf.stage, reproduced: true, isolated_env: c.isolated_env.clone(), observed_result: c.observed_result.clone(), sandbox_evidence: c.sandbox_evidence.clone(), issue_validated: true, issue_severity: c.issue_severity.clone(), issue_disclosure: c.issue_disclosure.clone(), fix_lineage: next_wf.fix_lineage, fix_branch: c.fix_branch.clone(), reviewer_lineage: next_wf.reviewer_lineage, review_approved: true, pr_title: "" };
   return Ok(StepOutcome { case_record: rec, ledger: next_ledger });
 }
 
@@ -508,6 +513,6 @@ pub fn step_finalize_pr(c: &CaseRecord, ledger: &Bytes, actor: String, pr_title:
   let wf = to_audit_case(&c);
   let next_wf = finalize_pr(&wf, &Role.Fixer).map_err(|e| map_workflow_error(&e))?;
   let next_ledger = append_log(&ledger, &timestamp, &actor, &"finalize_pr", &c.target_repo, &"allow", &"pr finalized after separate lineage approval")?;
-  let rec = CaseRecord { case_id: c.case_id.clone(), target_repo: c.target_repo.clone(), commit_sha: c.commit_sha.clone(), hypothesis_summary: c.hypothesis_summary.clone(), stage: next_wf.stage, reproduced: true, isolated_env: c.isolated_env.clone(), observed_result: c.observed_result.clone(), issue_validated: true, issue_severity: c.issue_severity.clone(), issue_disclosure: c.issue_disclosure.clone(), fix_lineage: next_wf.fix_lineage, fix_branch: c.fix_branch.clone(), reviewer_lineage: next_wf.reviewer_lineage, review_approved: true, pr_title: pr_title };
+  let rec = CaseRecord { case_id: c.case_id.clone(), target_repo: c.target_repo.clone(), commit_sha: c.commit_sha.clone(), hypothesis_summary: c.hypothesis_summary.clone(), stage: next_wf.stage, reproduced: true, isolated_env: c.isolated_env.clone(), observed_result: c.observed_result.clone(), sandbox_evidence: c.sandbox_evidence.clone(), issue_validated: true, issue_severity: c.issue_severity.clone(), issue_disclosure: c.issue_disclosure.clone(), fix_lineage: next_wf.fix_lineage, fix_branch: c.fix_branch.clone(), reviewer_lineage: next_wf.reviewer_lineage, review_approved: true, pr_title: pr_title };
   return Ok(StepOutcome { case_record: rec, ledger: next_ledger });
 }
