@@ -203,6 +203,15 @@ fn test_metrics_and_cardinality() -> Result<Int, Int>
   if c1 != 3 {
     return Err(301);
   }
+  // 秘密兆候を含むメトリクス名も拒否すること
+  let sec_name = encode_metric_line(&"2026-12-05T03:50:00Z", &"seer_preempt_ghp_abcdef", &"counter", 1, &List.new(), &List.new());
+  let c_sec_name = match sec_name {
+    Ok(_) => 0,
+    Err(e) => observe_error_code(&e),
+  };
+  if c_sec_name != 3 {
+    return Err(319);
+  }
   let mut k10 = List.new();
   let mut v10 = List.new();
   let mut i = 0;

@@ -464,11 +464,14 @@ pub fn norm_pattern_kind(k: &String) -> String
 }
 
 fn is_valid_seer_metric_name(name: &String) -> Bool
-  intent "seer_preempt_ で始まるスネークケースのメトリクス名か（ADR 0077 決定 4・ADR 0067 決定 3.3）"
+  intent "seer_preempt_ で始まる秘密を含まないスネークケースのメトリクス名か（ADR 0077 決定 4・ADR 0067 決定 3.3）"
   requires none
   ensures none
   effects none
 {
+  if contains_secret(&name) {
+    return false;
+  }
   let b = name.as_bytes();
   let n = b.byte_len();
   let prefix = "seer_preempt_".as_bytes();
