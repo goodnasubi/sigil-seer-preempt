@@ -1,0 +1,405 @@
+// 隔離実行と試行の上限（ADR 0077 決定 3・決定 6 段 2）。入出力を持たない純粋な部品。
+//
+// 対象は自分たちの管理下のシステム（許可表 scope.json に載った対象）の内側に限る。
+// - 隔離環境の作成・破棄（破棄後は一切の試行・通信を拒否し、証拠ログだけを残す）
+// - 外向き通信の既定閉鎖（許可表に載ったホスト・アドレスへの読み取り取得だけを例外として許可）
+// - 1 つの仮説あたりの試行回数・実行時間・生成データ量の有限の上限（超えたら自動停止して記録）
+// - 人間による途中停止と、停止後の隔離環境破棄
+// - 隔離外へ影響する操作（実環境への書き込み・外部送信・ホスト FS 書き込み）の拒否と記録
+
+module seer.isolation
+  targets server
+  trust none
+
+use seer.jsonutil.is_nonempty_single_line;
+use seer.ledger.append_record;
+use seer.ledger.new_record;
+use seer.scope.AuditScope;
+use seer.scope.TargetKind;
+use seer.scope.is_target_allowed;
+
+pub fn hard_max_attempts() -> Int
+  intent "試行回数上限のシステム最大値（10000 回）"
+  requires none
+  ensures result == 10000
+  effects none
+{
+  return 10000;
+}
+
+pub fn hard_max_elapsed_ms() -> Int
+  intent "実行時間上限のシステム最大値（3600000 ms = 1 時間）"
+  requires none
+  ensures result == 3600000
+  effects none
+{
+  return 3600000;
+}
+
+pub fn hard_max_output_bytes() -> Int
+  intent "生成データ量上限のシステム最大値（67108864 バイト = 64 MiB）"
+  requires none
+  ensures result == 67108864
+  effects none
+{
+  return 67108864;
+}
+
+pub enum IsolationError {
+  InvalidConfig,
+  TargetNotAllowed,
+  RealSecretRejected,
+  SandboxNotActive,
+  AlreadyDestroyed,
+  EgressDenied,
+  ExternalImpactDenied,
+  LimitExceededAttempts,
+  LimitExceededTime,
+  LimitExceededOutput,
+  InvalidDelta,
+  LedgerFailure,
+}
+
+pub fn isolation_error_code(e: &IsolationError) -> Int
+  intent "隔離実行エラーの番号（1〜12）"
+  requires none
+  ensures 1 <= result && result <= 12
+  effects none
+{
+  return match e {
+    IsolationError.InvalidConfig => 1,
+    IsolationError.TargetNotAllowed => 2,
+    IsolationError.RealSecretRejected => 3,
+    IsolationError.SandboxNotActive => 4,
+    IsolationError.AlreadyDestroyed => 5,
+    IsolationError.EgressDenied => 6,
+    IsolationError.ExternalImpactDenied => 7,
+    IsolationError.LimitExceededAttempts => 8,
+    IsolationError.LimitExceededTime => 9,
+    IsolationError.LimitExceededOutput => 10,
+    IsolationError.InvalidDelta => 11,
+    IsolationError.LedgerFailure => 12,
+  };
+}
+
+pub enum SandboxState {
+  Active,
+  StoppedByHuman,
+  StoppedByLimit,
+  Destroyed,
+}
+
+pub fn sandbox_state_code(s: &SandboxState) -> Int
+  intent "隔離環境の状態番号（1=稼働中, 2=人間停止, 3=上限停止, 4=破棄済み）"
+  requires none
+  ensures 1 <= result && result <= 4
+  effects none
+{
+  return match s {
+    SandboxState.Active => 1,
+    SandboxState.StoppedByHuman => 2,
+    SandboxState.StoppedByLimit => 3,
+    SandboxState.Destroyed => 4,
+  };
+}
+
+pub enum OperationKind {
+  SandboxLocal,
+  ExternalWrite,
+  ExternalSend,
+  HostFsWrite,
+}
+
+pub struct TrialLimits {
+  max_attempts: Int,
+  max_elapsed_ms: Int,
+  max_output_bytes: Int,
+}
+
+pub fn new_limits(max_attempts: Int, max_elapsed_ms: Int, max_output_bytes: Int) -> TrialLimits
+  intent "試行上限の構造体を作る"
+  requires none
+  ensures none
+  effects none
+{
+  return TrialLimits { max_attempts: max_attempts, max_elapsed_ms: max_elapsed_ms, max_output_bytes: max_output_bytes };
+}
+
+pub fn validate_limits(limits: &TrialLimits) -> Result<Int, IsolationError>
+  intent "試行回数・実行時間・生成データ量の上限が正の有限値かつシステム最大値以下か検証する"
+  requires none
+  ensures none
+  effects none
+{
+  if limits.max_attempts <= 0 || limits.max_attempts > hard_max_attempts() {
+    return Err(IsolationError.InvalidConfig);
+  }
+  if limits.max_elapsed_ms <= 0 || limits.max_elapsed_ms > hard_max_elapsed_ms() {
+    return Err(IsolationError.InvalidConfig);
+  }
+  if limits.max_output_bytes <= 0 || limits.max_output_bytes > hard_max_output_bytes() {
+    return Err(IsolationError.InvalidConfig);
+  }
+  return Ok(0);
+}
+
+fn is_mock_credential(label: &String) -> Bool
+  intent "資格情報ラベルが検証用の疑似資格情報（mock: 接頭辞）か判定する"
+  requires none
+  ensures none
+  effects none
+{
+  if !is_nonempty_single_line(&label, 128) {
+    return false;
+  }
+  let b = label.as_bytes();
+  if b.byte_len() <= 5 {
+    return false;
+  }
+  // "mock:" = 109, 111, 99, 107, 58
+  if b.get(0).unwrap_or(0) != 109 {
+    return false;
+  }
+  if b.get(1).unwrap_or(0) != 111 {
+    return false;
+  }
+  if b.get(2).unwrap_or(0) != 99 {
+    return false;
+  }
+  if b.get(3).unwrap_or(0) != 107 {
+    return false;
+  }
+  if b.get(4).unwrap_or(0) != 58 {
+    return false;
+  }
+  return true;
+}
+
+pub struct Sandbox {
+  id: String,
+  hypothesis_id: String,
+  actor: String,
+  target_repo: String,
+  egress_default_deny: Bool,
+  credential_label: String,
+  limits: TrialLimits,
+  attempts: Int,
+  elapsed_ms: Int,
+  output_bytes: Int,
+  state: SandboxState,
+  ledger: Bytes,
+}
+
+fn log_event(sb: &mut Sandbox, timestamp: &String, actor: &String, action: &String, target: &String, outcome: &String, reason: &String) -> Result<Int, IsolationError>
+  intent "隔離環境の追記専用ログへ 1 件記録する"
+  requires none
+  ensures none
+  effects none
+{
+  let rec = new_record(timestamp.clone(), actor.clone(), action.clone(), target.clone(), outcome.clone(), reason.clone());
+  let next = append_record(&sb.ledger, &rec).map_err(|e| IsolationError.LedgerFailure)?;
+  sb.ledger = next;
+  return Ok(0);
+}
+
+pub fn create_sandbox(scope: &AuditScope, id: String, hypothesis_id: String, actor: String, target_repo: String, credential_label: String, limits: TrialLimits, timestamp: String) -> Result<Sandbox, IsolationError>
+  intent "許可表・疑似資格情報・試行上限を検証し、外向き通信既定閉鎖の隔離環境を作成する"
+  requires none
+  ensures none
+  effects none
+{
+  if !is_nonempty_single_line(&id, 64) {
+    return Err(IsolationError.InvalidConfig);
+  }
+  if !is_nonempty_single_line(&hypothesis_id, 64) {
+    return Err(IsolationError.InvalidConfig);
+  }
+  if !is_nonempty_single_line(&actor, 128) {
+    return Err(IsolationError.InvalidConfig);
+  }
+  if !is_nonempty_single_line(&timestamp, 64) {
+    return Err(IsolationError.InvalidConfig);
+  }
+  if !is_target_allowed(&scope, &TargetKind.Repo, &target_repo) {
+    return Err(IsolationError.TargetNotAllowed);
+  }
+  if !is_mock_credential(&credential_label) {
+    return Err(IsolationError.RealSecretRejected);
+  }
+  let _ = validate_limits(&limits)?;
+  let mut sb = Sandbox { id: id, hypothesis_id: hypothesis_id, actor: actor.clone(), target_repo: target_repo.clone(), egress_default_deny: true, credential_label: credential_label, limits: limits, attempts: 0, elapsed_ms: 0, output_bytes: 0, state: SandboxState.Active, ledger: Bytes.new() };
+  let _ = log_event(&mut sb, &timestamp, &actor, &"sandbox_create", &target_repo, &"allow", &"egress default deny, mock credential verified")?;
+  return Ok(sb);
+}
+
+fn is_active(sb: &Sandbox) -> Bool
+  intent "隔離環境が稼働中（Active）か"
+  requires none
+  ensures none
+  effects none
+{
+  return sandbox_state_code(&sb.state) == 1;
+}
+
+fn is_destroyed(sb: &Sandbox) -> Bool
+  intent "隔離環境が破棄済み（Destroyed）か"
+  requires none
+  ensures none
+  effects none
+{
+  return sandbox_state_code(&sb.state) == 4;
+}
+
+pub fn check_egress(sb: &mut Sandbox, scope: &AuditScope, kind: &TargetKind, dest: &String, is_read_only_fetch: Bool, timestamp: &String) -> Result<Bool, IsolationError>
+  intent "隔離環境からの外向き通信を判定する（既定閉鎖。許可表のホスト・アドレスへの読み取り取得のみ許可）"
+  requires none
+  ensures none
+  effects none
+{
+  if is_destroyed(&sb) {
+    return Err(IsolationError.AlreadyDestroyed);
+  }
+  let actor = sb.actor.clone();
+  if !is_active(&sb) {
+    let _ = log_event(&mut sb, &timestamp, &actor, &"egress_check", &dest, &"deny", &"sandbox is not active")?;
+    return Err(IsolationError.SandboxNotActive);
+  }
+  if !is_nonempty_single_line(&dest, 256) {
+    let _ = log_event(&mut sb, &timestamp, &actor, &"egress_check", &"invalid", &"deny", &"invalid destination")?;
+    return Err(IsolationError.EgressDenied);
+  }
+  if !is_read_only_fetch {
+    let _ = log_event(&mut sb, &timestamp, &actor, &"egress_check", &dest, &"deny", &"outbound write or send is forbidden; record as proposal only")?;
+    return Err(IsolationError.ExternalImpactDenied);
+  }
+  let kind_ok = match kind {
+    TargetKind.Host => true,
+    TargetKind.Address => true,
+    TargetKind.Repo => false,
+  };
+  if !kind_ok || !is_target_allowed(&scope, &kind, &dest) {
+    let _ = log_event(&mut sb, &timestamp, &actor, &"egress_check", &dest, &"deny", &"egress default deny: destination not in allowlist")?;
+    return Err(IsolationError.EgressDenied);
+  }
+  let _ = log_event(&mut sb, &timestamp, &actor, &"egress_check", &dest, &"allow", &"read-only fetch to allowlisted destination")?;
+  return Ok(true);
+}
+
+pub fn check_operation(sb: &mut Sandbox, op: &OperationKind, detail: &String, timestamp: &String) -> Result<Bool, IsolationError>
+  intent "隔離環境内での操作が隔離外へ影響しないか判定し、隔離外への操作は拒否して記録する"
+  requires none
+  ensures none
+  effects none
+{
+  if is_destroyed(&sb) {
+    return Err(IsolationError.AlreadyDestroyed);
+  }
+  let actor = sb.actor.clone();
+  let repo = sb.target_repo.clone();
+  if !is_active(&sb) {
+    let _ = log_event(&mut sb, &timestamp, &actor, &"operation_check", &repo, &"deny", &"sandbox is not active")?;
+    return Err(IsolationError.SandboxNotActive);
+  }
+  let target_label = match is_nonempty_single_line(&detail, 256) {
+    true => detail.clone(),
+    false => repo,
+  };
+  match op {
+    OperationKind.SandboxLocal => {
+      let _ = log_event(&mut sb, &timestamp, &actor, &"operation_check", &target_label, &"allow", &"sandbox-local operation")?;
+      return Ok(true);
+    }
+    OperationKind.ExternalWrite => {
+      let _ = log_event(&mut sb, &timestamp, &actor, &"operation_check", &target_label, &"deny", &"external write forbidden; recorded as proposal")?;
+      return Err(IsolationError.ExternalImpactDenied);
+    }
+    OperationKind.ExternalSend => {
+      let _ = log_event(&mut sb, &timestamp, &actor, &"operation_check", &target_label, &"deny", &"external send forbidden; recorded as proposal")?;
+      return Err(IsolationError.ExternalImpactDenied);
+    }
+    OperationKind.HostFsWrite => {
+      let _ = log_event(&mut sb, &timestamp, &actor, &"operation_check", &target_label, &"deny", &"host filesystem write forbidden; recorded as proposal")?;
+      return Err(IsolationError.ExternalImpactDenied);
+    }
+  }
+}
+
+pub fn record_trial(sb: &mut Sandbox, delta_ms: Int, delta_bytes: Int, timestamp: &String) -> Result<Int, IsolationError>
+  intent "1 回の試行を記録し、回数・時間・生成データ量のいずれかが上限を超えたら自動停止して記録する"
+  requires none
+  ensures none
+  effects none
+{
+  if is_destroyed(&sb) {
+    return Err(IsolationError.AlreadyDestroyed);
+  }
+  let actor = sb.actor.clone();
+  let hyp = sb.hypothesis_id.clone();
+  if !is_active(&sb) {
+    let _ = log_event(&mut sb, &timestamp, &actor, &"trial", &hyp, &"deny", &"sandbox is not active")?;
+    return Err(IsolationError.SandboxNotActive);
+  }
+  if delta_ms < 0 || delta_bytes < 0 {
+    let _ = log_event(&mut sb, &timestamp, &actor, &"trial", &hyp, &"deny", &"negative duration or output bytes")?;
+    return Err(IsolationError.InvalidDelta);
+  }
+  let next_attempts = sb.attempts + 1;
+  let next_ms = sb.elapsed_ms + delta_ms;
+  let next_bytes = sb.output_bytes + delta_bytes;
+  if next_attempts > sb.limits.max_attempts {
+    sb.state = SandboxState.StoppedByLimit;
+    let _ = log_event(&mut sb, &timestamp, &actor, &"trial_abort", &hyp, &"deny", &"attempt limit exceeded; auto-stopped")?;
+    return Err(IsolationError.LimitExceededAttempts);
+  }
+  if next_ms > sb.limits.max_elapsed_ms {
+    sb.state = SandboxState.StoppedByLimit;
+    let _ = log_event(&mut sb, &timestamp, &actor, &"trial_abort", &hyp, &"deny", &"elapsed time limit exceeded; auto-stopped")?;
+    return Err(IsolationError.LimitExceededTime);
+  }
+  if next_bytes > sb.limits.max_output_bytes {
+    sb.state = SandboxState.StoppedByLimit;
+    let _ = log_event(&mut sb, &timestamp, &actor, &"trial_abort", &hyp, &"deny", &"output bytes limit exceeded; auto-stopped")?;
+    return Err(IsolationError.LimitExceededOutput);
+  }
+  sb.attempts = next_attempts;
+  sb.elapsed_ms = next_ms;
+  sb.output_bytes = next_bytes;
+  let _ = log_event(&mut sb, &timestamp, &actor, &"trial", &hyp, &"allow", &"trial within limits")?;
+  return Ok(next_attempts);
+}
+
+pub fn stop_by_human(sb: &mut Sandbox, operator: &String, reason: &String, timestamp: &String) -> Result<Int, IsolationError>
+  intent "実行中の監査を人間が途中で停止する（停止後に隔離環境を破棄できる）"
+  requires none
+  ensures none
+  effects none
+{
+  if is_destroyed(&sb) {
+    return Err(IsolationError.AlreadyDestroyed);
+  }
+  if !is_nonempty_single_line(&operator, 128) || !is_nonempty_single_line(&reason, 512) {
+    return Err(IsolationError.InvalidConfig);
+  }
+  let sb_id = sb.id.clone();
+  sb.state = SandboxState.StoppedByHuman;
+  let _ = log_event(&mut sb, &timestamp, &operator, &"human_stop", &sb_id, &"allow", &reason)?;
+  return Ok(0);
+}
+
+pub fn destroy_sandbox(sb: &mut Sandbox, actor: &String, timestamp: &String) -> Result<Bytes, IsolationError>
+  intent "隔離環境を破棄し、再現の証拠（追記専用ログ）だけを返す"
+  requires none
+  ensures none
+  effects none
+{
+  if is_destroyed(&sb) {
+    return Err(IsolationError.AlreadyDestroyed);
+  }
+  if !is_nonempty_single_line(&actor, 128) {
+    return Err(IsolationError.InvalidConfig);
+  }
+  let sb_id = sb.id.clone();
+  let _ = log_event(&mut sb, &timestamp, &actor, &"sandbox_destroy", &sb_id, &"allow", &"sandbox destroyed; evidence preserved")?;
+  sb.state = SandboxState.Destroyed;
+  return Ok(sb.ledger.clone());
+}

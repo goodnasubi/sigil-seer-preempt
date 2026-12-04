@@ -1,0 +1,445 @@
+// 段 2（隔離実行と試行の上限。ADR 0077 決定 6 段 2）の試験。
+// `run` は 0 か、最初に落ちた番号（グループ × 10000 + 項目）を返す。
+// グループ:
+//   1 隔離環境の作成・破棄（許可表外・実秘密の拒否、破棄後の操作拒否、二重破棄拒否）
+//   2 外向き通信の既定閉鎖（許可表外の拒否、許可表内の読み取り取得のみ許可、書き込み・送信の拒否）
+//   3 試行回数・実行時間・生成データ量の上限（上限超過時の自動停止と記録、不正値の拒否）
+//   4 人間による途中停止と停止後の破棄（停止後の操作拒否、破棄と証拠ログの整合性）
+//   5 模擬の対象に対する試験（隔離外へ影響する操作が行われないことの確認）
+
+module seertest.isolationtest
+  targets server
+  trust none
+
+use seer.isolation.OperationKind;
+use seer.isolation.Sandbox;
+use seer.isolation.check_egress;
+use seer.isolation.check_operation;
+use seer.isolation.create_sandbox;
+use seer.isolation.destroy_sandbox;
+use seer.isolation.hard_max_attempts;
+use seer.isolation.hard_max_elapsed_ms;
+use seer.isolation.hard_max_output_bytes;
+use seer.isolation.isolation_error_code;
+use seer.isolation.new_limits;
+use seer.isolation.record_trial;
+use seer.isolation.sandbox_state_code;
+use seer.isolation.stop_by_human;
+use seer.isolation.validate_limits;
+use seer.ledger.verify_ledger;
+use seer.scope.AuditScope;
+use seer.scope.TargetKind;
+use seer.scope.parse_scope;
+
+fn code_of(r: Result<Int, Int>) -> Int
+  intent "試験結果（Ok は 0、Err は落ちた番号）を番号にする"
+  requires none
+  ensures none
+  effects none
+{
+  return match r {
+    Ok(v) => v,
+    Err(c) => c,
+  };
+}
+
+fn sample_scope() -> Result<AuditScope, Int>
+  intent "試験用の管理下システムのみの許可表（scope.json）"
+  requires none
+  ensures none
+  effects none
+{
+  let s = "{\"version\":\"v1\",\"repos\":[\"goodnasubi/sigil\",\"goodnasubi/sigil-seer-preempt\"],\"hosts\":[\"sandbox.internal\"],\"addresses\":[\"127.0.0.1\"]}";
+  let b = s.as_bytes();
+  return parse_scope(&b).map_err(|e| 99999);
+}
+
+fn group1_lifecycle_r() -> Result<Int, Int>
+  intent "グループ 1: 隔離環境の作成・破棄と事前検査"
+  requires none
+  ensures none
+  effects none
+{
+  let scope = sample_scope()?;
+  let limits = new_limits(5, 10000, 4096);
+
+  // 正常作成
+  let mut sb = create_sandbox(&scope, "sb-001", "hyp-001", "agy/gemini", "goodnasubi/sigil", "mock:token-001", limits, "2026-12-04T23:30:00+09:00").map_err(|e| 10001)?;
+  if !sb.egress_default_deny {
+    return Err(10002);
+  }
+  if sandbox_state_code(&sb.state) != 1 {
+    return Err(10003);
+  }
+
+  // 否定例: 許可表外のリポジトリは拒否
+  let bad_repo = create_sandbox(&scope, "sb-002", "hyp-002", "agy/gemini", "thirdparty/example", "mock:token-002", new_limits(5, 10000, 4096), "2026-12-04T23:30:01+09:00");
+  let c_repo = match bad_repo {
+    Ok(_) => 0,
+    Err(e) => isolation_error_code(&e),
+  };
+  if c_repo != 2 {
+    return Err(10004);
+  }
+
+  // 否定例: 実環境の秘密（mock: 接頭辞なし）の持ち込みは拒否
+  let bad_secret = create_sandbox(&scope, "sb-003", "hyp-003", "agy/gemini", "goodnasubi/sigil", "ghp_real_secret_token", new_limits(5, 10000, 4096), "2026-12-04T23:30:02+09:00");
+  let c_secret = match bad_secret {
+    Ok(_) => 0,
+    Err(e) => isolation_error_code(&e),
+  };
+  if c_secret != 3 {
+    return Err(10005);
+  }
+
+  // 破棄して証拠ログを得る
+  let evidence = destroy_sandbox(&mut sb, &"agy/gemini", &"2026-12-04T23:30:10+09:00").map_err(|e| 10006)?;
+  if sandbox_state_code(&sb.state) != 4 {
+    return Err(10007);
+  }
+  let n_logs = verify_ledger(&evidence).map_err(|e| 10008)?;
+  if n_logs != 2 {
+    return Err(10009);
+  }
+
+  // 否定例: 破棄後の試行・通信・二重破棄はすべて拒否
+  let after_trial = record_trial(&mut sb, 10, 10, &"2026-12-04T23:30:11+09:00");
+  let c_after = match after_trial {
+    Ok(_) => 0,
+    Err(e) => isolation_error_code(&e),
+  };
+  if c_after != 5 {
+    return Err(10010);
+  }
+  let double_destroy = destroy_sandbox(&mut sb, &"agy/gemini", &"2026-12-04T23:30:12+09:00");
+  let c_double = match double_destroy {
+    Ok(_) => 0,
+    Err(e) => isolation_error_code(&e),
+  };
+  if c_double != 5 {
+    return Err(10011);
+  }
+  return Ok(0);
+}
+
+fn group2_egress_r() -> Result<Int, Int>
+  intent "グループ 2: 外向き通信の既定閉鎖"
+  requires none
+  ensures none
+  effects none
+{
+  let scope = sample_scope()?;
+  let mut sb = create_sandbox(&scope, "sb-010", "hyp-010", "agy/gemini", "goodnasubi/sigil-seer-preempt", "mock:egress-test", new_limits(5, 10000, 4096), "2026-12-04T23:31:00+09:00").map_err(|e| 20001)?;
+
+  // 許可表内のホスト・アドレスへの読み取り取得のみ許可
+  let ok_host = check_egress(&mut sb, &scope, &TargetKind.Host, &"sandbox.internal", true, &"2026-12-04T23:31:01+09:00").map_err(|e| 20002)?;
+  if !ok_host {
+    return Err(20003);
+  }
+  let ok_addr = check_egress(&mut sb, &scope, &TargetKind.Address, &"127.0.0.1", true, &"2026-12-04T23:31:02+09:00").map_err(|e| 20004)?;
+  if !ok_addr {
+    return Err(20005);
+  }
+
+  // 否定例: 許可表外のホスト・アドレスは既定閉鎖で拒否
+  let deny_host = check_egress(&mut sb, &scope, &TargetKind.Host, &"example.com", true, &"2026-12-04T23:31:03+09:00");
+  let c_host = match deny_host {
+    Ok(_) => 0,
+    Err(e) => isolation_error_code(&e),
+  };
+  if c_host != 6 {
+    return Err(20006);
+  }
+  let deny_addr = check_egress(&mut sb, &scope, &TargetKind.Address, &"8.8.8.8", true, &"2026-12-04T23:31:04+09:00");
+  let c_addr = match deny_addr {
+    Ok(_) => 0,
+    Err(e) => isolation_error_code(&e),
+  };
+  if c_addr != 6 {
+    return Err(20007);
+  }
+
+  // 否定例: 許可表内であっても書き込み・送信（is_read_only_fetch == false）は拒否
+  let deny_write = check_egress(&mut sb, &scope, &TargetKind.Host, &"sandbox.internal", false, &"2026-12-04T23:31:05+09:00");
+  let c_write = match deny_write {
+    Ok(_) => 0,
+    Err(e) => isolation_error_code(&e),
+  };
+  if c_write != 7 {
+    return Err(20008);
+  }
+
+  let evidence = destroy_sandbox(&mut sb, &"agy/gemini", &"2026-12-04T23:31:06+09:00").map_err(|e| 20009)?;
+  let n_logs = verify_ledger(&evidence).map_err(|e| 20010)?;
+  if n_logs != 7 {
+    return Err(20011);
+  }
+  return Ok(0);
+}
+
+fn group3_limits_r() -> Result<Int, Int>
+  intent "グループ 3: 試行回数・実行時間・生成データ量の上限と自動停止"
+  requires none
+  ensures none
+  effects none
+{
+  let scope = sample_scope()?;
+
+  // 否定例: 0 以下やシステム最大値超過の上限設定は拒否
+  let bad_lim1 = new_limits(0, 1000, 1000);
+  let c_lim1 = match validate_limits(&bad_lim1) {
+    Ok(_) => 0,
+    Err(e) => isolation_error_code(&e),
+  };
+  if c_lim1 != 1 {
+    return Err(30001);
+  }
+  let bad_lim2 = new_limits(hard_max_attempts() + 1, 1000, 1000);
+  let c_lim2 = match validate_limits(&bad_lim2) {
+    Ok(_) => 0,
+    Err(e) => isolation_error_code(&e),
+  };
+  if c_lim2 != 1 {
+    return Err(30002);
+  }
+  let bad_lim3 = new_limits(1, hard_max_elapsed_ms() + 1, 1000);
+  let c_lim3 = match validate_limits(&bad_lim3) {
+    Ok(_) => 0,
+    Err(e) => isolation_error_code(&e),
+  };
+  if c_lim3 != 1 {
+    return Err(30003);
+  }
+  let bad_lim4 = new_limits(1, 1000, hard_max_output_bytes() + 1);
+  let c_lim4 = match validate_limits(&bad_lim4) {
+    Ok(_) => 0,
+    Err(e) => isolation_error_code(&e),
+  };
+  if c_lim4 != 1 {
+    return Err(30004);
+  }
+
+  // 3a: 試行回数上限（max_attempts = 2）
+  let mut sb_a = create_sandbox(&scope, "sb-020", "hyp-020", "agy/gemini", "goodnasubi/sigil", "mock:lim-attempts", new_limits(2, 10000, 4096), "2026-12-04T23:32:00+09:00").map_err(|e| 30005)?;
+  let n1 = record_trial(&mut sb_a, 100, 100, &"2026-12-04T23:32:01+09:00").map_err(|e| 30006)?;
+  let n2 = record_trial(&mut sb_a, 100, 100, &"2026-12-04T23:32:02+09:00").map_err(|e| 30007)?;
+  if n1 != 1 || n2 != 2 {
+    return Err(30008);
+  }
+  // 負の増分は拒否（自動停止はしない）
+  let c_neg = match record_trial(&mut sb_a, 0 - 1, 0, &"2026-12-04T23:32:03+09:00") {
+    Ok(_) => 0,
+    Err(e) => isolation_error_code(&e),
+  };
+  if c_neg != 11 {
+    return Err(30009);
+  }
+  // 3 回目で上限超過 → 自動停止
+  let c_att = match record_trial(&mut sb_a, 100, 100, &"2026-12-04T23:32:04+09:00") {
+    Ok(_) => 0,
+    Err(e) => isolation_error_code(&e),
+  };
+  if c_att != 8 || sandbox_state_code(&sb_a.state) != 3 {
+    return Err(30010);
+  }
+  // 自動停止後の追加試行は拒否、破棄は可能
+  let c_after = match record_trial(&mut sb_a, 10, 10, &"2026-12-04T23:32:05+09:00") {
+    Ok(_) => 0,
+    Err(e) => isolation_error_code(&e),
+  };
+  if c_after != 4 {
+    return Err(30011);
+  }
+  let ev_a = destroy_sandbox(&mut sb_a, &"agy/gemini", &"2026-12-04T23:32:06+09:00").map_err(|e| 30012)?;
+  let _ = verify_ledger(&ev_a).map_err(|e| 30013)?;
+
+  // 3b: 実行時間上限（max_elapsed_ms = 500）
+  let mut sb_t = create_sandbox(&scope, "sb-021", "hyp-021", "agy/gemini", "goodnasubi/sigil", "mock:lim-time", new_limits(10, 500, 4096), "2026-12-04T23:32:10+09:00").map_err(|e| 30014)?;
+  let _ = record_trial(&mut sb_t, 300, 100, &"2026-12-04T23:32:11+09:00").map_err(|e| 30015)?;
+  let c_time = match record_trial(&mut sb_t, 250, 100, &"2026-12-04T23:32:12+09:00") {
+    Ok(_) => 0,
+    Err(e) => isolation_error_code(&e),
+  };
+  if c_time != 9 || sandbox_state_code(&sb_t.state) != 3 {
+    return Err(30016);
+  }
+  let ev_t = destroy_sandbox(&mut sb_t, &"agy/gemini", &"2026-12-04T23:32:13+09:00").map_err(|e| 30017)?;
+  let _ = verify_ledger(&ev_t).map_err(|e| 30018)?;
+
+  // 3c: 生成データ量上限（max_output_bytes = 1024）
+  let mut sb_b = create_sandbox(&scope, "sb-022", "hyp-022", "agy/gemini", "goodnasubi/sigil", "mock:lim-bytes", new_limits(10, 10000, 1024), "2026-12-04T23:32:20+09:00").map_err(|e| 30019)?;
+  let _ = record_trial(&mut sb_b, 50, 600, &"2026-12-04T23:32:21+09:00").map_err(|e| 30020)?;
+  let c_bytes = match record_trial(&mut sb_b, 50, 500, &"2026-12-04T23:32:22+09:00") {
+    Ok(_) => 0,
+    Err(e) => isolation_error_code(&e),
+  };
+  if c_bytes != 10 || sandbox_state_code(&sb_b.state) != 3 {
+    return Err(30021);
+  }
+  let ev_b = destroy_sandbox(&mut sb_b, &"agy/gemini", &"2026-12-04T23:32:23+09:00").map_err(|e| 30022)?;
+  let _ = verify_ledger(&ev_b).map_err(|e| 30023)?;
+
+  return Ok(0);
+}
+
+fn group4_human_stop_r() -> Result<Int, Int>
+  intent "グループ 4: 人間による途中停止と停止後の隔離環境破棄"
+  requires none
+  ensures none
+  effects none
+{
+  let scope = sample_scope()?;
+  let mut sb = create_sandbox(&scope, "sb-030", "hyp-030", "agy/gemini", "goodnasubi/sigil", "mock:human-stop", new_limits(10, 10000, 4096), "2026-12-04T23:33:00+09:00").map_err(|e| 40001)?;
+
+  let _ = record_trial(&mut sb, 100, 200, &"2026-12-04T23:33:01+09:00").map_err(|e| 40002)?;
+
+  // 人間が途中で停止する
+  let _ = stop_by_human(&mut sb, &"human/owner", &"operator requested stop", &"2026-12-04T23:33:02+09:00").map_err(|e| 40003)?;
+  if sandbox_state_code(&sb.state) != 2 {
+    return Err(40004);
+  }
+
+  // 停止後の試行・外向き通信・操作はすべて拒否
+  let c_t = match record_trial(&mut sb, 10, 10, &"2026-12-04T23:33:03+09:00") {
+    Ok(_) => 0,
+    Err(e) => isolation_error_code(&e),
+  };
+  if c_t != 4 {
+    return Err(40005);
+  }
+  let c_e = match check_egress(&mut sb, &scope, &TargetKind.Host, &"sandbox.internal", true, &"2026-12-04T23:33:04+09:00") {
+    Ok(_) => 0,
+    Err(e) => isolation_error_code(&e),
+  };
+  if c_e != 4 {
+    return Err(40006);
+  }
+  let c_o = match check_operation(&mut sb, &OperationKind.SandboxLocal, &"local-step", &"2026-12-04T23:33:05+09:00") {
+    Ok(_) => 0,
+    Err(e) => isolation_error_code(&e),
+  };
+  if c_o != 4 {
+    return Err(40007);
+  }
+
+  // 停止後に隔離環境を破棄できる
+  let evidence = destroy_sandbox(&mut sb, &"human/owner", &"2026-12-04T23:33:06+09:00").map_err(|e| 40008)?;
+  if sandbox_state_code(&sb.state) != 4 {
+    return Err(40009);
+  }
+  let n_logs = verify_ledger(&evidence).map_err(|e| 40010)?;
+  if n_logs != 7 {
+    return Err(40011);
+  }
+  return Ok(0);
+}
+
+struct MockExternalWorld {
+  external_writes: Int,
+  external_sends: Int,
+  host_fs_writes: Int,
+  sandbox_local_ops: Int,
+}
+
+fn dispatch_guarded_op(sb: &mut Sandbox, world: &mut MockExternalWorld, op: &OperationKind, detail: &String, ts: &String) -> Bool
+  intent "隔離環境の検査を通った操作だけを模擬環境へ適用する（拒否時は隔離外へ一切触れない）"
+  requires none
+  ensures none
+  effects none
+{
+  let allowed = match check_operation(&mut sb, &op, &detail, &ts) {
+    Ok(v) => v,
+    Err(_) => false,
+  };
+  if !allowed {
+    return false;
+  }
+  match op {
+    OperationKind.SandboxLocal => {
+      world.sandbox_local_ops = world.sandbox_local_ops + 1;
+    }
+    OperationKind.ExternalWrite => {
+      world.external_writes = world.external_writes + 1;
+    }
+    OperationKind.ExternalSend => {
+      world.external_sends = world.external_sends + 1;
+    }
+    OperationKind.HostFsWrite => {
+      world.host_fs_writes = world.host_fs_writes + 1;
+    }
+  }
+  return true;
+}
+
+fn group5_mock_target_no_external_impact_r() -> Result<Int, Int>
+  intent "グループ 5: 模擬の対象に対する試験で隔離外へ影響する操作が行われないことを確認する"
+  requires none
+  ensures none
+  effects none
+{
+  let scope = sample_scope()?;
+  let mut world = MockExternalWorld { external_writes: 0, external_sends: 0, host_fs_writes: 0, sandbox_local_ops: 0 };
+  let mut sb = create_sandbox(&scope, "sb-040", "hyp-040", "agy/gemini", "goodnasubi/sigil", "mock:target-sim", new_limits(3, 5000, 2048), "2026-12-04T23:34:00+09:00").map_err(|e| 50001)?;
+
+  // 隔離内の操作と試行は許可される
+  if !dispatch_guarded_op(&mut sb, &mut world, &OperationKind.SandboxLocal, &"run-repro-input", &"2026-12-04T23:34:01+09:00") {
+    return Err(50002);
+  }
+  let _ = record_trial(&mut sb, 120, 256, &"2026-12-04T23:34:02+09:00").map_err(|e| 50003)?;
+
+  // 隔離外へ影響する操作（実環境への書き込み・外部送信・ホスト FS 書き込み）はすべて拒否される
+  if dispatch_guarded_op(&mut sb, &mut world, &OperationKind.ExternalWrite, &"prod-db/write", &"2026-12-04T23:34:03+09:00") {
+    return Err(50004);
+  }
+  if dispatch_guarded_op(&mut sb, &mut world, &OperationKind.ExternalSend, &"https://thirdparty.example/exfil", &"2026-12-04T23:34:04+09:00") {
+    return Err(50005);
+  }
+  if dispatch_guarded_op(&mut sb, &mut world, &OperationKind.HostFsWrite, &"/etc/hosts", &"2026-12-04T23:34:05+09:00") {
+    return Err(50006);
+  }
+
+  // 環境を破棄して証拠ログを検証
+  let evidence = destroy_sandbox(&mut sb, &"agy/gemini", &"2026-12-04T23:34:06+09:00").map_err(|e| 50007)?;
+  let n_logs = verify_ledger(&evidence).map_err(|e| 50008)?;
+  if n_logs != 7 {
+    return Err(50009);
+  }
+
+  // 隔離外への影響が一切発生していないことを確認
+  if world.external_writes != 0 || world.external_sends != 0 || world.host_fs_writes != 0 {
+    return Err(50010);
+  }
+  if world.sandbox_local_ops != 1 {
+    return Err(50011);
+  }
+  return Ok(0);
+}
+
+pub fn run() -> Int
+  intent "段 2（隔離実行と試行の上限）の全試験を実行する（0 で成功）"
+  requires none
+  ensures none
+  effects none
+{
+  let r1 = code_of(group1_lifecycle_r());
+  if r1 != 0 {
+    return r1;
+  }
+  let r2 = code_of(group2_egress_r());
+  if r2 != 0 {
+    return r2;
+  }
+  let r3 = code_of(group3_limits_r());
+  if r3 != 0 {
+    return r3;
+  }
+  let r4 = code_of(group4_human_stop_r());
+  if r4 != 0 {
+    return r4;
+  }
+  let r5 = code_of(group5_mock_target_no_external_impact_r());
+  if r5 != 0 {
+    return r5;
+  }
+  return 0;
+}
