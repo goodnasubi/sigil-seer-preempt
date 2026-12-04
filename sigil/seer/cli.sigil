@@ -20,6 +20,7 @@ module seer.cli
   targets server
   trust none
 
+use seer.isolation.TrialLimits;
 use seer.isolation.new_limits;
 use seer.issue.max_issue_bytes;
 use seer.pipeline.PipelineError;
@@ -36,10 +37,12 @@ use seer.pipeline.step_propose_fix;
 use seer.pipeline.step_reproduce;
 use seer.pipeline.step_review;
 use seer.request.max_request_bytes;
+use seer.scope.AuditScope;
 use seer.scope.is_target_allowed;
 use seer.scope.max_scope_bytes;
 use seer.scope.parse_scope;
 use seer.scope.parse_target_kind;
+use seer.workflow.Lineage;
 
 struct CliErr {
   code: Int,
@@ -231,6 +234,56 @@ fn read_optional_case(path: &String, limit: Int) -> Result<Option<Bytes>, CliErr
   };
 }
 
+fn ledger_lock_path(ledger_path: &String) -> String
+  intent "追記専用記録の排他ロック用ディレクトリ経路を作る"
+  requires none
+  ensures none
+  effects none
+{
+  let b = ledger_path.as_bytes().concat(&".lock".as_bytes());
+  return b.to_string_utf8().unwrap_or("");
+}
+
+fn acquire_ledger_lock(ledger_path: &String) -> Result<String, CliErr>
+  intent "追記専用記録の排他ロックを原子的に取得する"
+  requires none
+  ensures none
+  effects fs
+{
+  let lp = ledger_lock_path(&ledger_path);
+  let _ = fs.create_dir(&Path.new(&lp)).map_err(|e| match e {
+    IoError.AlreadyExists(_) => err2("ledger is locked"),
+    _ => err2("failed to acquire ledger lock"),
+  })?;
+  return Ok(lp);
+}
+
+fn release_ledger_lock(lock_path: &String) -> Int
+  intent "追記専用記録の排他ロックを解放する"
+  requires none
+  ensures none
+  effects fs
+{
+  return match fs.remove_dir(&Path.new(&lock_path)) {
+    Ok(_) => 0,
+    Err(_) => 1,
+  };
+}
+
+fn cmd_explore_locked(scope: &AuditScope, req_bytes: &Bytes, case_path: &String, ledger_path: &String, actor: String, case_id: String, commit_sha: String, summary: String, timestamp: String) -> Result<String, CliErr>
+  intent "排他ロック下で探索段の読み書きを実行する"
+  requires none
+  ensures none
+  effects fs
+{
+  let prev_case = read_optional_case(&case_path, max_case_bytes())?;
+  let ledger_bytes = read_ledger_or_empty(&ledger_path, max_ledger_file_bytes())?;
+  let out = step_explore(&scope, &req_bytes, &ledger_bytes, actor, case_id, commit_sha, summary, timestamp).map_err(|e| map_pipe_err(&e))?;
+  let case_json = serialize_case(&out.case_record);
+  let _ = commit_case_and_ledger(&case_path, prev_case, &case_json, &ledger_path, &out.ledger)?;
+  return Ok(stage_name(&out.case_record.stage));
+}
+
 fn cmd_explore(argv: &List<String>) -> Result<String, CliErr>
   intent "探索段を実行しケースと記録を書き出す"
   requires none
@@ -249,11 +302,24 @@ fn cmd_explore(argv: &List<String>) -> Result<String, CliErr>
   let scope_bytes = fs.read_bytes(&Path.new(&scope_path), max_scope_bytes()).map_err(|e| err2("failed to read scope"))?;
   let scope = parse_scope(&scope_bytes).map_err(|e| err1("invalid scope"))?;
   let req_bytes = fs.read_bytes(&Path.new(&req_path), max_request_bytes()).map_err(|e| err2("failed to read request"))?;
-  let prev_case = read_optional_case(&case_path, max_case_bytes())?;
+  let lock_path = acquire_ledger_lock(&ledger_path)?;
+  let res = cmd_explore_locked(&scope, &req_bytes, &case_path, &ledger_path, actor, case_id, commit_sha, summary, timestamp);
+  let _ = release_ledger_lock(&lock_path);
+  return res;
+}
+
+fn cmd_reproduce_locked(scope: &AuditScope, case_path: &String, ledger_path: &String, actor: String, sandbox_id: String, credential: String, limits: TrialLimits, reproduced: Bool, elapsed_ms: Int, output_bytes: Int, observed: String, timestamp: String) -> Result<String, CliErr>
+  intent "排他ロック下で再現段の読み書きを実行する"
+  requires none
+  ensures none
+  effects fs
+{
+  let case_bytes = fs.read_bytes(&Path.new(&case_path), max_case_bytes()).map_err(|e| err2("failed to read case"))?;
+  let c = parse_case(&case_bytes).map_err(|e| map_pipe_err(&e))?;
   let ledger_bytes = read_ledger_or_empty(&ledger_path, max_ledger_file_bytes())?;
-  let out = step_explore(&scope, &req_bytes, &ledger_bytes, actor, case_id, commit_sha, summary, timestamp).map_err(|e| map_pipe_err(&e))?;
+  let out = step_reproduce(&scope, &c, &ledger_bytes, actor, sandbox_id, credential, limits, reproduced, elapsed_ms, output_bytes, observed, timestamp).map_err(|e| map_pipe_err(&e))?;
   let case_json = serialize_case(&out.case_record);
-  let _ = commit_case_and_ledger(&case_path, prev_case, &case_json, &ledger_path, &out.ledger)?;
+  let _ = commit_case_and_ledger(&case_path, Some(case_bytes), &case_json, &ledger_path, &out.ledger)?;
   return Ok(stage_name(&out.case_record.stage));
 }
 
@@ -285,11 +351,23 @@ fn cmd_reproduce(argv: &List<String>) -> Result<String, CliErr>
   let timestamp = req_flag(&argv, &"--timestamp", "missing --timestamp")?;
   let scope_bytes = fs.read_bytes(&Path.new(&scope_path), max_scope_bytes()).map_err(|e| err2("failed to read scope"))?;
   let scope = parse_scope(&scope_bytes).map_err(|e| err1("invalid scope"))?;
+  let limits = new_limits(max_attempts, max_elapsed, max_output);
+  let lock_path = acquire_ledger_lock(&ledger_path)?;
+  let res = cmd_reproduce_locked(&scope, &case_path, &ledger_path, actor, sandbox_id, credential, limits, reproduced, elapsed_ms, output_bytes, observed, timestamp);
+  let _ = release_ledger_lock(&lock_path);
+  return res;
+}
+
+fn cmd_file_issue_locked(scope: &AuditScope, case_path: &String, issue_bytes: &Bytes, ledger_path: &String, actor: String, timestamp: String) -> Result<String, CliErr>
+  intent "排他ロック下で Issue 化段の読み書きを実行する"
+  requires none
+  ensures none
+  effects fs
+{
   let case_bytes = fs.read_bytes(&Path.new(&case_path), max_case_bytes()).map_err(|e| err2("failed to read case"))?;
   let c = parse_case(&case_bytes).map_err(|e| map_pipe_err(&e))?;
   let ledger_bytes = read_ledger_or_empty(&ledger_path, max_ledger_file_bytes())?;
-  let limits = new_limits(max_attempts, max_elapsed, max_output);
-  let out = step_reproduce(&scope, &c, &ledger_bytes, actor, sandbox_id, credential, limits, reproduced, elapsed_ms, output_bytes, observed, timestamp).map_err(|e| map_pipe_err(&e))?;
+  let out = step_file_issue(&scope, &c, &issue_bytes, &ledger_bytes, actor, timestamp).map_err(|e| map_pipe_err(&e))?;
   let case_json = serialize_case(&out.case_record);
   let _ = commit_case_and_ledger(&case_path, Some(case_bytes), &case_json, &ledger_path, &out.ledger)?;
   return Ok(stage_name(&out.case_record.stage));
@@ -309,11 +387,23 @@ fn cmd_file_issue(argv: &List<String>) -> Result<String, CliErr>
   let timestamp = req_flag(&argv, &"--timestamp", "missing --timestamp")?;
   let scope_bytes = fs.read_bytes(&Path.new(&scope_path), max_scope_bytes()).map_err(|e| err2("failed to read scope"))?;
   let scope = parse_scope(&scope_bytes).map_err(|e| err1("invalid scope"))?;
+  let issue_bytes = fs.read_bytes(&Path.new(&issue_path), max_issue_bytes()).map_err(|e| err2("failed to read issue"))?;
+  let lock_path = acquire_ledger_lock(&ledger_path)?;
+  let res = cmd_file_issue_locked(&scope, &case_path, &issue_bytes, &ledger_path, actor, timestamp);
+  let _ = release_ledger_lock(&lock_path);
+  return res;
+}
+
+fn cmd_propose_fix_locked(case_path: &String, ledger_path: &String, actor: String, fixer_lineage: &Lineage, branch: String, summary: String, timestamp: String) -> Result<String, CliErr>
+  intent "排他ロック下で修正案段の読み書きを実行する"
+  requires none
+  ensures none
+  effects fs
+{
   let case_bytes = fs.read_bytes(&Path.new(&case_path), max_case_bytes()).map_err(|e| err2("failed to read case"))?;
   let c = parse_case(&case_bytes).map_err(|e| map_pipe_err(&e))?;
-  let issue_bytes = fs.read_bytes(&Path.new(&issue_path), max_issue_bytes()).map_err(|e| err2("failed to read issue"))?;
   let ledger_bytes = read_ledger_or_empty(&ledger_path, max_ledger_file_bytes())?;
-  let out = step_file_issue(&scope, &c, &issue_bytes, &ledger_bytes, actor, timestamp).map_err(|e| map_pipe_err(&e))?;
+  let out = step_propose_fix(&c, &ledger_bytes, actor, &fixer_lineage, branch, summary, timestamp).map_err(|e| map_pipe_err(&e))?;
   let case_json = serialize_case(&out.case_record);
   let _ = commit_case_and_ledger(&case_path, Some(case_bytes), &case_json, &ledger_path, &out.ledger)?;
   return Ok(stage_name(&out.case_record.stage));
@@ -333,10 +423,22 @@ fn cmd_propose_fix(argv: &List<String>) -> Result<String, CliErr>
   let branch = req_flag(&argv, &"--branch", "missing --branch")?;
   let summary = req_flag(&argv, &"--summary", "missing --summary")?;
   let timestamp = req_flag(&argv, &"--timestamp", "missing --timestamp")?;
+  let lock_path = acquire_ledger_lock(&ledger_path)?;
+  let res = cmd_propose_fix_locked(&case_path, &ledger_path, actor, &fixer_lineage, branch, summary, timestamp);
+  let _ = release_ledger_lock(&lock_path);
+  return res;
+}
+
+fn cmd_review_locked(case_path: &String, ledger_path: &String, actor: String, reviewer_lineage: &Lineage, approved: Bool, comment: String, timestamp: String) -> Result<String, CliErr>
+  intent "排他ロック下で別系統レビュー段の読み書きを実行する"
+  requires none
+  ensures none
+  effects fs
+{
   let case_bytes = fs.read_bytes(&Path.new(&case_path), max_case_bytes()).map_err(|e| err2("failed to read case"))?;
   let c = parse_case(&case_bytes).map_err(|e| map_pipe_err(&e))?;
   let ledger_bytes = read_ledger_or_empty(&ledger_path, max_ledger_file_bytes())?;
-  let out = step_propose_fix(&c, &ledger_bytes, actor, &fixer_lineage, branch, summary, timestamp).map_err(|e| map_pipe_err(&e))?;
+  let out = step_review(&c, &ledger_bytes, actor, &reviewer_lineage, approved, comment, timestamp).map_err(|e| map_pipe_err(&e))?;
   let case_json = serialize_case(&out.case_record);
   let _ = commit_case_and_ledger(&case_path, Some(case_bytes), &case_json, &ledger_path, &out.ledger)?;
   return Ok(stage_name(&out.case_record.stage));
@@ -357,10 +459,22 @@ fn cmd_review(argv: &List<String>) -> Result<String, CliErr>
   let approved = parse_bool_arg(&approved_str).ok_or(err2("invalid --approved"))?;
   let comment = req_flag(&argv, &"--comment", "missing --comment")?;
   let timestamp = req_flag(&argv, &"--timestamp", "missing --timestamp")?;
+  let lock_path = acquire_ledger_lock(&ledger_path)?;
+  let res = cmd_review_locked(&case_path, &ledger_path, actor, &reviewer_lineage, approved, comment, timestamp);
+  let _ = release_ledger_lock(&lock_path);
+  return res;
+}
+
+fn cmd_finalize_pr_locked(case_path: &String, ledger_path: &String, actor: String, pr_title: String, timestamp: String) -> Result<String, CliErr>
+  intent "排他ロック下で PR 確定段の読み書きを実行する"
+  requires none
+  ensures none
+  effects fs
+{
   let case_bytes = fs.read_bytes(&Path.new(&case_path), max_case_bytes()).map_err(|e| err2("failed to read case"))?;
   let c = parse_case(&case_bytes).map_err(|e| map_pipe_err(&e))?;
   let ledger_bytes = read_ledger_or_empty(&ledger_path, max_ledger_file_bytes())?;
-  let out = step_review(&c, &ledger_bytes, actor, &reviewer_lineage, approved, comment, timestamp).map_err(|e| map_pipe_err(&e))?;
+  let out = step_finalize_pr(&c, &ledger_bytes, actor, pr_title, timestamp).map_err(|e| map_pipe_err(&e))?;
   let case_json = serialize_case(&out.case_record);
   let _ = commit_case_and_ledger(&case_path, Some(case_bytes), &case_json, &ledger_path, &out.ledger)?;
   return Ok(stage_name(&out.case_record.stage));
@@ -377,13 +491,10 @@ fn cmd_finalize_pr(argv: &List<String>) -> Result<String, CliErr>
   let actor = req_flag(&argv, &"--actor", "missing --actor")?;
   let pr_title = req_flag(&argv, &"--pr-title", "missing --pr-title")?;
   let timestamp = req_flag(&argv, &"--timestamp", "missing --timestamp")?;
-  let case_bytes = fs.read_bytes(&Path.new(&case_path), max_case_bytes()).map_err(|e| err2("failed to read case"))?;
-  let c = parse_case(&case_bytes).map_err(|e| map_pipe_err(&e))?;
-  let ledger_bytes = read_ledger_or_empty(&ledger_path, max_ledger_file_bytes())?;
-  let out = step_finalize_pr(&c, &ledger_bytes, actor, pr_title, timestamp).map_err(|e| map_pipe_err(&e))?;
-  let case_json = serialize_case(&out.case_record);
-  let _ = commit_case_and_ledger(&case_path, Some(case_bytes), &case_json, &ledger_path, &out.ledger)?;
-  return Ok(stage_name(&out.case_record.stage));
+  let lock_path = acquire_ledger_lock(&ledger_path)?;
+  let res = cmd_finalize_pr_locked(&case_path, &ledger_path, actor, pr_title, timestamp);
+  let _ = release_ledger_lock(&lock_path);
+  return res;
 }
 
 fn cmd_status(argv: &List<String>) -> Result<String, CliErr>

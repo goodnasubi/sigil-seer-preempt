@@ -112,7 +112,11 @@ expect_ok "ケース3 explore" "explore" "$CLI" explore --scope "$SCOPE" --reque
 expect_reject "ケース3 再現前の Issue 化（段飛ばし）拒否" "invalid_transition" "$CLI" file-issue --scope "$SCOPE" --case "$C3" --issue "$ISSUE_OK" --ledger "$L3" --actor agy --timestamp 2026-12-05T02:21:00+09:00
 expect_ok "ケース3 reproduce(true)" "reproduce" "$CLI" reproduce --scope "$SCOPE" --case "$C3" --ledger "$L3" --actor agy --sandbox-id sb-e2e-003 --credential mock:verify-token --reproduced true --observed "reproduced" --timestamp 2026-12-05T02:22:00+09:00
 expect_reject "ケース3 再現証拠欠如の Issue 化拒否" "invalid_issue" "$CLI" file-issue --scope "$SCOPE" --case "$C3" --issue "$ISSUE_NO_EVIDENCE" --ledger "$L3" --actor agy --timestamp 2026-12-05T02:23:00+09:00
-expect_ok "ケース3 file-issue" "issue_filed" "$CLI" file-issue --scope "$SCOPE" --case "$C3" --issue "$ISSUE_OK" --ledger "$L3" --actor agy --timestamp 2026-12-05T02:24:00+09:00
+ISSUE_OK_3="$WORK/issue_ok_3.json"
+cat > "$ISSUE_OK_3" <<EOF
+{"version":"v1","target_repo":"goodnasubi/sigil-mock-target","commit_sha":"$MOCK_SHA","repro_steps":"run mock parser in isolated sandbox","isolated_env":"sb-e2e-003","observed_result":"reproduced","reproduced_at":"2026-12-05T02:22:00+09:00","impact":"availability: parser crash","severity":"medium","acceptance_criteria":"add bounds check and regression test","disclosure":"public"}
+EOF
+expect_ok "ケース3 file-issue" "issue_filed" "$CLI" file-issue --scope "$SCOPE" --case "$C3" --issue "$ISSUE_OK_3" --ledger "$L3" --actor agy --timestamp 2026-12-05T02:24:00+09:00
 expect_ok "ケース3 propose-fix(gemini)" "fix_proposed" "$CLI" propose-fix --case "$C3" --ledger "$L3" --actor agy --fixer-lineage gemini --branch agy/E/mock-fix-3 --summary "fix bounds" --timestamp 2026-12-05T02:25:00+09:00
 expect_reject "ケース3 レビュー前の PR 確定（段飛ばし）拒否" "invalid_transition" "$CLI" finalize-pr --case "$C3" --ledger "$L3" --actor agy --pr-title "fix: bounds" --timestamp 2026-12-05T02:26:00+09:00
 expect_reject "ケース3 同一系統（gemini）の承認拒否" "same_lineage_approval" "$CLI" review --case "$C3" --ledger "$L3" --actor agy --reviewer-lineage gemini --approved true --comment "self approve" --timestamp 2026-12-05T02:27:00+09:00

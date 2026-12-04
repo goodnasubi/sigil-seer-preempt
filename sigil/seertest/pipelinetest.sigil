@@ -158,7 +158,8 @@ fn test_same_lineage_and_stage_skip_rejected() -> Result<Int, Int>
       }
     }
   }
-  let o3 = step_file_issue(&scope, &o2.case_record, &iss, &o2.ledger, "agy", "2026-12-05T02:24:00+09:00").map_err(|e| 308)?;
+  let iss3 = "{\"version\":\"v1\",\"target_repo\":\"goodnasubi/sigil-mock-target\",\"commit_sha\":\"0123456789abcdef0123456789abcdef01234567\",\"repro_steps\":\"run parser on crafted input in sandbox\",\"isolated_env\":\"sb-mock-003\",\"observed_result\":\"reproduced\",\"reproduced_at\":\"2026-12-05T02:22:00+09:00\",\"impact\":\"crash\",\"severity\":\"medium\",\"acceptance_criteria\":\"fix\",\"disclosure\":\"public\"}";
+  let o3 = step_file_issue(&scope, &o2.case_record, &iss3.as_bytes(), &o2.ledger, "agy", "2026-12-05T02:24:00+09:00").map_err(|e| 308)?;
   let o4 = step_propose_fix(&o3.case_record, &o3.ledger, "agy", &Lineage.Gemini, "agy/E/mock-fix-3", "fix bounds", "2026-12-05T02:25:00+09:00").map_err(|e| 309)?;
   // レビュー前の PR 確定（段飛ばし）は拒否
   match step_finalize_pr(&o4.case_record, &o4.ledger, "agy", "fix: bounds", "2026-12-05T02:26:00+09:00") {
