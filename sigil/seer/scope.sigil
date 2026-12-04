@@ -1,0 +1,155 @@
+// 許可表（scope.json）の解釈と対象判定（ADR 0077 決定 1.1・決定 6 段 1）。入出力を持たない純粋な部品。
+//
+// 許可表の形式（v1）:
+//   {"version":"v1","repos":["goodnasubi/sigil"],"hosts":["sandbox.internal"],"addresses":["127.0.0.1"]}
+// 許可表に載っていないリポジトリ・ホスト・アドレスへは、探索も再現も行わず拒否する。
+
+module seer.scope
+  targets server
+  trust none
+
+use seer.jsonutil.JsonError;
+use seer.jsonutil.array_items;
+use seer.jsonutil.child;
+use seer.jsonutil.is_nonempty_single_line;
+use seer.jsonutil.keys_exactly;
+use seer.jsonutil.object_fields;
+use seer.jsonutil.parse_json;
+use seer.jsonutil.str_field;
+use seer.jsonutil.string_at;
+
+pub fn max_scope_bytes() -> Int
+  intent "許可表の入力サイズ上限（64 KiB）"
+  requires none
+  ensures result == 65536
+  effects none
+{
+  return 65536;
+}
+
+pub fn max_entries_per_kind() -> Int
+  intent "区分ごとの許可エントリ数の上限（256 件）"
+  requires none
+  ensures result == 256
+  effects none
+{
+  return 256;
+}
+
+pub enum TargetKind {
+  Repo,
+  Host,
+  Address,
+}
+
+pub fn parse_target_kind(s: &String) -> Option<TargetKind>
+  intent "対象区分の文字列を TargetKind へ変換する"
+  requires none
+  ensures none
+  effects none
+{
+  if s.clone() == "repo" {
+    return Some(TargetKind.Repo);
+  }
+  if s.clone() == "host" {
+    return Some(TargetKind.Host);
+  }
+  if s.clone() == "address" {
+    return Some(TargetKind.Address);
+  }
+  return None;
+}
+
+pub struct AuditScope {
+  repos: List<String>,
+  hosts: List<String>,
+  addresses: List<String>,
+}
+
+fn parse_string_list(v: &JsonValue, idx: Int) -> Result<List<String>, JsonError>
+  intent "JSON 配列を空でない単一行文字列の一覧として読む"
+  requires none
+  ensures none
+  effects none
+{
+  let items = array_items(&v, idx).ok_or(JsonError.BadSchema)?;
+  if items.len() > max_entries_per_kind() {
+    return Err(JsonError.TooLarge);
+  }
+  let mut out = List.new();
+  let mut i = 0;
+  while i < items.len() {
+    let elem_idx = match items.get(i) {
+      Some(n) => n + 0,
+      None => 0 - 1,
+    };
+    let s = string_at(&v, elem_idx).ok_or(JsonError.BadSchema)?;
+    if !is_nonempty_single_line(&s, 256) {
+      return Err(JsonError.BadValue);
+    }
+    out.push(s);
+    i = i + 1;
+  }
+  return Ok(out);
+}
+
+pub fn parse_scope(data: &Bytes) -> Result<AuditScope, JsonError>
+  intent "scope.json を厳格に解釈して AuditScope を返す"
+  requires none
+  ensures none
+  effects none
+{
+  let v = parse_json(&data, max_scope_bytes())?;
+  let fields = object_fields(&v, v.root()).ok_or(JsonError.BadSchema)?;
+  if !keys_exactly(&fields, &"version,repos,hosts,addresses") {
+    return Err(JsonError.BadSchema);
+  }
+  let ver = str_field(&v, &fields, &"version").ok_or(JsonError.BadSchema)?;
+  if ver != "v1" {
+    return Err(JsonError.BadVersion);
+  }
+  let repos_idx = child(&fields, &"repos").ok_or(JsonError.BadSchema)?;
+  let hosts_idx = child(&fields, &"hosts").ok_or(JsonError.BadSchema)?;
+  let addrs_idx = child(&fields, &"addresses").ok_or(JsonError.BadSchema)?;
+  let repos = parse_string_list(&v, repos_idx)?;
+  let hosts = parse_string_list(&v, hosts_idx)?;
+  let addresses = parse_string_list(&v, addrs_idx)?;
+  return Ok(AuditScope { repos: repos, hosts: hosts, addresses: addresses });
+}
+
+fn contains_str(list: &List<String>, target: &String) -> Bool
+  intent "文字列一覧に target が完全一致で含まれるか"
+  requires none
+  ensures none
+  effects none
+{
+  let mut i = 0;
+  while i < list.len() {
+    match list.get(i) {
+      Some(item) => {
+        if item.clone() == target.clone() {
+          return true;
+        }
+      }
+      None => {}
+    }
+    i = i + 1;
+  }
+  return false;
+}
+
+pub fn is_target_allowed(scope: &AuditScope, kind: &TargetKind, target: &String) -> Bool
+  intent "対象が許可表に載っているか判定する（載っていなければ false）"
+  requires none
+  ensures none
+  effects none
+{
+  if !is_nonempty_single_line(&target, 256) {
+    return false;
+  }
+  return match kind {
+    TargetKind.Repo => contains_str(&scope.repos, &target),
+    TargetKind.Host => contains_str(&scope.hosts, &target),
+    TargetKind.Address => contains_str(&scope.addresses, &target),
+  };
+}

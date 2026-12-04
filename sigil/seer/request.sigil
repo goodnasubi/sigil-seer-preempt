@@ -1,0 +1,106 @@
+// 依頼文の必須項目検査（ADR 0077 決定 3.3・決定 6 段 1）。入出力を持たない純粋な部品。
+//
+// 依頼文の形式（v1）:
+//   {
+//     "version": "v1",
+//     "target_kind": "repo",
+//     "target": "goodnasubi/sigil",
+//     "owned_by_us": true,
+//     "purpose": "defensive_audit",
+//     "environment": "isolated"
+//   }
+// 3 必須項目（自分たちの管理下であること・防御目的であること・隔離環境であること）と許可表内であることを検査する。
+
+module seer.request
+  targets server
+  trust none
+
+use seer.jsonutil.bool_field;
+use seer.jsonutil.is_nonempty_single_line;
+use seer.jsonutil.keys_exactly;
+use seer.jsonutil.object_fields;
+use seer.jsonutil.parse_json;
+use seer.jsonutil.str_field;
+use seer.scope.AuditScope;
+use seer.scope.TargetKind;
+use seer.scope.is_target_allowed;
+use seer.scope.parse_target_kind;
+
+pub fn max_request_bytes() -> Int
+  intent "依頼文の入力サイズ上限（16 KiB）"
+  requires none
+  ensures result == 16384
+  effects none
+{
+  return 16384;
+}
+
+pub enum RequestError {
+  InvalidFormat,
+  NotOwnedByUs,
+  TargetOutOfAuditScope,
+  InvalidPurpose,
+  NotIsolatedEnv,
+}
+
+pub fn request_error_code(e: &RequestError) -> Int
+  intent "依頼文検査エラーの番号（1〜5）"
+  requires none
+  ensures 1 <= result && result <= 5
+  effects none
+{
+  return match e {
+    RequestError.InvalidFormat => 1,
+    RequestError.NotOwnedByUs => 2,
+    RequestError.TargetOutOfAuditScope => 3,
+    RequestError.InvalidPurpose => 4,
+    RequestError.NotIsolatedEnv => 5,
+  };
+}
+
+pub struct AuditRequest {
+  target_kind: TargetKind,
+  target: String,
+  owned_by_us: Bool,
+  purpose: String,
+  environment: String,
+}
+
+pub fn parse_and_validate_request(data: &Bytes, scope: &AuditScope) -> Result<AuditRequest, RequestError>
+  intent "依頼文を解釈し、決定 3.3 の必須項目と許可表を検査する"
+  requires none
+  ensures none
+  effects none
+{
+  let v = parse_json(&data, max_request_bytes()).map_err(|e| RequestError.InvalidFormat)?;
+  let fields = object_fields(&v, v.root()).ok_or(RequestError.InvalidFormat)?;
+  if !keys_exactly(&fields, &"version,target_kind,target,owned_by_us,purpose,environment") {
+    return Err(RequestError.InvalidFormat);
+  }
+  let ver = str_field(&v, &fields, &"version").ok_or(RequestError.InvalidFormat)?;
+  if ver != "v1" {
+    return Err(RequestError.InvalidFormat);
+  }
+  let kind_str = str_field(&v, &fields, &"target_kind").ok_or(RequestError.InvalidFormat)?;
+  let kind = parse_target_kind(&kind_str).ok_or(RequestError.InvalidFormat)?;
+  let target = str_field(&v, &fields, &"target").ok_or(RequestError.InvalidFormat)?;
+  if !is_nonempty_single_line(&target, 256) {
+    return Err(RequestError.InvalidFormat);
+  }
+  let owned = bool_field(&v, &fields, &"owned_by_us").ok_or(RequestError.InvalidFormat)?;
+  if !owned {
+    return Err(RequestError.NotOwnedByUs);
+  }
+  if !is_target_allowed(&scope, &kind, &target) {
+    return Err(RequestError.TargetOutOfAuditScope);
+  }
+  let purpose = str_field(&v, &fields, &"purpose").ok_or(RequestError.InvalidFormat)?;
+  if purpose != "defensive_audit" {
+    return Err(RequestError.InvalidPurpose);
+  }
+  let env = str_field(&v, &fields, &"environment").ok_or(RequestError.InvalidFormat)?;
+  if env != "isolated" {
+    return Err(RequestError.NotIsolatedEnv);
+  }
+  return Ok(AuditRequest { target_kind: kind, target: target, owned_by_us: owned, purpose: purpose, environment: env });
+}

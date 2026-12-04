@@ -1,0 +1,393 @@
+// JSON 解析・文字列検査・JSON 文字列エスケープの共通部品。入出力を持たない純粋な部品。
+
+module seer.jsonutil
+  targets server
+  trust none
+
+pub enum JsonError {
+  TooLarge,
+  BadJson,
+  BadVersion,
+  BadSchema,
+  BadValue,
+}
+
+pub fn json_error_code(e: &JsonError) -> Int
+  intent "解析エラーの番号（1〜5）"
+  requires none
+  ensures 1 <= result && result <= 5
+  effects none
+{
+  return match e {
+    JsonError.TooLarge => 1,
+    JsonError.BadJson => 2,
+    JsonError.BadVersion => 3,
+    JsonError.BadSchema => 4,
+    JsonError.BadValue => 5,
+  };
+}
+
+pub fn parse_json(data: &Bytes, limit: Int) -> Result<JsonValue, JsonError>
+  intent "サイズ上限を調べてから JSON を解析する"
+  requires limit > 0
+  ensures none
+  effects none
+{
+  if data.byte_len() > limit {
+    return Err(JsonError.TooLarge);
+  }
+  return json.parse(&data).map_err(|e| JsonError.BadJson);
+}
+
+pub fn node_at(v: &JsonValue, idx: Int) -> Option<JsonNode>
+  intent "ノード表の idx 番目のノードを返す"
+  requires none
+  ensures none
+  effects none
+{
+  let nodes = v.nodes();
+  return match nodes.get(idx) {
+    Some(n) => Some(n.clone()),
+    None => None,
+  };
+}
+
+pub fn object_fields(v: &JsonValue, idx: Int) -> Option<List<JsonField>>
+  intent "idx 番目のノードがオブジェクトならそのフィールド一覧を返す"
+  requires none
+  ensures none
+  effects none
+{
+  return match node_at(&v, idx) {
+    Some(n) => match n {
+      JsonNode.Object(f) => Some(f),
+      _ => None,
+    },
+    None => None,
+  };
+}
+
+pub fn array_items(v: &JsonValue, idx: Int) -> Option<List<Int>>
+  intent "idx 番目のノードが配列ならその要素インデックス一覧を返す"
+  requires none
+  ensures none
+  effects none
+{
+  return match node_at(&v, idx) {
+    Some(n) => match n {
+      JsonNode.Array(items) => Some(items),
+      _ => None,
+    },
+    None => None,
+  };
+}
+
+pub fn string_at(v: &JsonValue, idx: Int) -> Option<String>
+  intent "idx 番目のノードが文字列ならその値を返す"
+  requires none
+  ensures none
+  effects none
+{
+  return match node_at(&v, idx) {
+    Some(n) => match n {
+      JsonNode.Str(s) => Some(s),
+      _ => None,
+    },
+    None => None,
+  };
+}
+
+pub fn int_at(v: &JsonValue, idx: Int) -> Option<Int>
+  intent "idx 番目のノードが整数ならその値を返す"
+  requires none
+  ensures none
+  effects none
+{
+  return match node_at(&v, idx) {
+    Some(n) => match n {
+      JsonNode.Int(i) => Some(i + 0),
+      _ => None,
+    },
+    None => None,
+  };
+}
+
+pub fn bool_at(v: &JsonValue, idx: Int) -> Option<Bool>
+  intent "idx 番目のノードが真偽値ならその値を返す"
+  requires none
+  ensures none
+  effects none
+{
+  return match node_at(&v, idx) {
+    Some(n) => match n {
+      JsonNode.Bool(b) => Some(b),
+      _ => None,
+    },
+    None => None,
+  };
+}
+
+pub fn child(fields: &List<JsonField>, key: &String) -> Option<Int>
+  intent "オブジェクトの key に対応する子ノード番号を返す"
+  requires none
+  ensures none
+  effects none
+{
+  let mut i = 0;
+  while i < fields.len() {
+    match fields.get(i) {
+      Some(f) => {
+        if f.name() == key.clone() {
+          return Some(f.index() + 0);
+        }
+      }
+      None => {}
+    }
+    i = i + 1;
+  }
+  return None;
+}
+
+pub fn str_field(v: &JsonValue, fields: &List<JsonField>, key: &String) -> Option<String>
+  intent "オブジェクトの key の文字列値を返す"
+  requires none
+  ensures none
+  effects none
+{
+  let idx = child(&fields, &key)?;
+  return string_at(&v, idx);
+}
+
+pub fn int_field(v: &JsonValue, fields: &List<JsonField>, key: &String) -> Option<Int>
+  intent "オブジェクトの key の整数値を返す"
+  requires none
+  ensures none
+  effects none
+{
+  let idx = child(&fields, &key)?;
+  return int_at(&v, idx);
+}
+
+pub fn bool_field(v: &JsonValue, fields: &List<JsonField>, key: &String) -> Option<Bool>
+  intent "オブジェクトの key の真偽値を返す"
+  requires none
+  ensures none
+  effects none
+{
+  let idx = child(&fields, &key)?;
+  return bool_at(&v, idx);
+}
+
+pub fn keys_exactly(fields: &List<JsonField>, expected: &String) -> Bool
+  intent "オブジェクトのキー集合がコンマ区切りの期待一覧と過不足なく一致するか"
+  requires none
+  ensures none
+  effects none
+{
+  let want = expected.as_bytes();
+  let mut names = List.new();
+  let mut cur = Bytes.new();
+  let mut i = 0;
+  while i <= want.byte_len() {
+    let c = match i < want.byte_len() {
+      true => want.get(i).unwrap_or(44),
+      false => 44,
+    };
+    if c == 44 {
+      names.push(cur.to_string_utf8().unwrap_or(""));
+      cur = Bytes.new();
+    } else {
+      cur.push(c);
+    }
+    i = i + 1;
+  }
+  if fields.len() != names.len() {
+    return false;
+  }
+  let mut k = 0;
+  while k < names.len() {
+    let mut found = false;
+    let mut j = 0;
+    while j < fields.len() {
+      match fields.get(j) {
+        Some(f) => {
+          if f.name() == names.get(k).map(|s| s.clone()).unwrap_or("") {
+            found = true;
+          }
+        }
+        None => {}
+      }
+      j = j + 1;
+    }
+    if !found {
+      return false;
+    }
+    k = k + 1;
+  }
+  return true;
+}
+
+pub fn is_nonempty_single_line(s: &String, max_bytes: Int) -> Bool
+  intent "空でなく、上限以下で、制御文字（改行・タブ・NUL 等）を含まない文字列か"
+  requires max_bytes > 0
+  ensures none
+  effects none
+{
+  let b = s.as_bytes();
+  let n = b.byte_len();
+  if n == 0 || n > max_bytes {
+    return false;
+  }
+  let mut i = 0;
+  let mut has_non_space = false;
+  while i < n {
+    let c = b.get(i).unwrap_or(0);
+    if c < 32 || c == 127 {
+      return false;
+    }
+    if c != 32 {
+      has_non_space = true;
+    }
+    i = i + 1;
+  }
+  return has_non_space;
+}
+
+pub fn is_nonempty_text(s: &String, max_bytes: Int) -> Bool
+  intent "空でなく、上限以下で、改行とタブ以外の制御文字を含まない文字列か"
+  requires max_bytes > 0
+  ensures none
+  effects none
+{
+  let b = s.as_bytes();
+  let n = b.byte_len();
+  if n == 0 || n > max_bytes {
+    return false;
+  }
+  let mut i = 0;
+  let mut has_visible = false;
+  while i < n {
+    let c = b.get(i).unwrap_or(0);
+    if c == 10 || c == 13 || c == 9 {
+      i = i + 1;
+    } else if c < 32 || c == 127 {
+      return false;
+    } else {
+      if c != 32 {
+        has_visible = true;
+      }
+      i = i + 1;
+    }
+  }
+  return has_visible;
+}
+
+pub fn is_lower_hex_40(s: &String) -> Bool
+  intent "40 桁の小文字 16 進数（Git コミット SHA）か"
+  requires none
+  ensures none
+  effects none
+{
+  let b = s.as_bytes();
+  if b.byte_len() != 40 {
+    return false;
+  }
+  let mut i = 0;
+  while i < 40 {
+    let c = b.get(i).unwrap_or(0);
+    let is_digit = c >= 48 && c <= 57;
+    let is_hex = c >= 97 && c <= 102;
+    if !is_digit && !is_hex {
+      return false;
+    }
+    i = i + 1;
+  }
+  return true;
+}
+
+pub fn append_bytes(dst: &mut Bytes, src: &Bytes) -> Int
+  intent "src の全バイトを dst へ追記する"
+  requires none
+  ensures result == src.byte_len()
+  effects none
+{
+  let n = src.byte_len();
+  let mut i = 0;
+  while i < n {
+    dst.push(src.get(i).unwrap_or(0));
+    i = i + 1;
+  }
+  return n;
+}
+
+pub fn append_str(dst: &mut Bytes, s: &String) -> Int
+  intent "文字列の UTF-8 バイト列を dst へ追記する"
+  requires none
+  ensures none
+  effects none
+{
+  let b = s.as_bytes();
+  return append_bytes(&mut dst, &b);
+}
+
+pub fn append_json_string(dst: &mut Bytes, s: &String) -> Int
+  intent "文字列を JSON 文字列リテラルとしてエスケープして dst へ追記する"
+  requires none
+  ensures none
+  effects none
+{
+  let b = s.as_bytes();
+  let n = b.byte_len();
+  dst.push(34);
+  let mut i = 0;
+  while i < n {
+    let c = b.get(i).unwrap_or(0);
+    if c == 34 {
+      dst.push(92);
+      dst.push(34);
+    } else if c == 92 {
+      dst.push(92);
+      dst.push(92);
+    } else if c == 10 {
+      dst.push(92);
+      dst.push(110);
+    } else if c == 13 {
+      dst.push(92);
+      dst.push(114);
+    } else if c == 9 {
+      dst.push(92);
+      dst.push(116);
+    } else {
+      dst.push(c);
+    }
+    i = i + 1;
+  }
+  dst.push(34);
+  return n;
+}
+
+pub fn append_nat(dst: &mut Bytes, v: Int) -> Int
+  intent "非負整数を 10 進表記で dst へ追記する"
+  requires v >= 0
+  ensures none
+  effects none
+{
+  if v == 0 {
+    dst.push(48);
+    return 1;
+  }
+  let mut rev = Bytes.new();
+  let mut x = v;
+  while x > 0 {
+    let d = x % 10;
+    rev.push(48 + d);
+    x = x / 10;
+  }
+  let n = rev.byte_len();
+  let mut i = n - 1;
+  while i >= 0 {
+    dst.push(rev.get(i).unwrap_or(48));
+    i = i - 1;
+  }
+  return n;
+}

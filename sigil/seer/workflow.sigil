@@ -1,0 +1,268 @@
+// 役割・流れの状態遷移（ADR 0077 決定 2.1・2.2・決定 6 段 1）。入出力を持たない純粋な部品。
+//
+// 流れの固定:
+//   Explore（探索） -> Reproduce（再現） -> IssueFiled（Issue 化） -> FixProposed（修正案） -> Reviewed（別系統レビュー） -> PrReady（PR）
+//
+// 規則:
+//   - 再現できない仮説は Issue 化できない。
+//   - 段を飛ばせない（再現前の Issue 化、レビュー前の PR 確定を拒否）。
+//   - 探索役・検証役・修正役は同系統でもよいが、レビュー役は修正役と必ず別系統とする（同一系統の承認を拒否）。
+
+module seer.workflow
+  targets server
+  trust none
+
+pub enum Role {
+  Explorer,
+  Verifier,
+  Fixer,
+  Reviewer,
+}
+
+pub enum Lineage {
+  Claude,
+  Gemini,
+  Codex,
+  Human,
+}
+
+pub fn lineage_code(l: &Lineage) -> Int
+  intent "系統の識別番号（1〜4）"
+  requires none
+  ensures 1 <= result && result <= 4
+  effects none
+{
+  return match l {
+    Lineage.Claude => 1,
+    Lineage.Gemini => 2,
+    Lineage.Codex => 3,
+    Lineage.Human => 4,
+  };
+}
+
+pub fn same_lineage(a: &Lineage, b: &Lineage) -> Bool
+  intent "2 つの系統が同一かどうか"
+  requires none
+  ensures none
+  effects none
+{
+  return lineage_code(&a) == lineage_code(&b);
+}
+
+pub enum Stage {
+  Explore,
+  Reproduce,
+  IssueFiled,
+  FixProposed,
+  Reviewed,
+  PrReady,
+}
+
+pub fn stage_code(s: &Stage) -> Int
+  intent "流れの段の番号（1〜6）"
+  requires none
+  ensures 1 <= result && result <= 6
+  effects none
+{
+  return match s {
+    Stage.Explore => 1,
+    Stage.Reproduce => 2,
+    Stage.IssueFiled => 3,
+    Stage.FixProposed => 4,
+    Stage.Reviewed => 5,
+    Stage.PrReady => 6,
+  };
+}
+
+pub enum WorkflowError {
+  InvalidTransition,
+  WrongRole,
+  NotReproduced,
+  IssueNotValidated,
+  SameLineageApproval,
+  ReviewNotApproved,
+}
+
+pub fn workflow_error_code(e: &WorkflowError) -> Int
+  intent "状態遷移エラーの番号（1〜6）"
+  requires none
+  ensures 1 <= result && result <= 6
+  effects none
+{
+  return match e {
+    WorkflowError.InvalidTransition => 1,
+    WorkflowError.WrongRole => 2,
+    WorkflowError.NotReproduced => 3,
+    WorkflowError.IssueNotValidated => 4,
+    WorkflowError.SameLineageApproval => 5,
+    WorkflowError.ReviewNotApproved => 6,
+  };
+}
+
+pub struct AuditCase {
+  stage: Stage,
+  reproduced: Bool,
+  issue_validated: Bool,
+  fix_lineage: Option<Lineage>,
+  reviewer_lineage: Option<Lineage>,
+  review_approved: Bool,
+}
+
+pub fn new_case() -> AuditCase
+  intent "探索段（Explore）から始まる新しい監査ケースを作る"
+  requires none
+  ensures none
+  effects none
+{
+  return AuditCase { stage: Stage.Explore, reproduced: false, issue_validated: false, fix_lineage: None, reviewer_lineage: None, review_approved: false };
+}
+
+pub fn record_reproduction(c: &AuditCase, role: &Role, reproduced: Bool) -> Result<AuditCase, WorkflowError>
+  intent "探索 -> 再現へ遷移し、再現成否を記録する（検証役のみ）"
+  requires none
+  ensures none
+  effects none
+{
+  if stage_code(&c.stage) != 1 {
+    return Err(WorkflowError.InvalidTransition);
+  }
+  let ok_role = match role {
+    Role.Verifier => true,
+    _ => false,
+  };
+  if !ok_role {
+    return Err(WorkflowError.WrongRole);
+  }
+  return Ok(AuditCase { stage: Stage.Reproduce, reproduced: reproduced, issue_validated: false, fix_lineage: None, reviewer_lineage: None, review_approved: false });
+}
+
+pub fn file_issue(c: &AuditCase, role: &Role, issue_validated: Bool) -> Result<AuditCase, WorkflowError>
+  intent "再現 -> Issue 化へ遷移する（再現済みかつ Issue 形式検査済みのみ）"
+  requires none
+  ensures none
+  effects none
+{
+  if stage_code(&c.stage) != 2 {
+    return Err(WorkflowError.InvalidTransition);
+  }
+  let ok_role = match role {
+    Role.Verifier => true,
+    _ => false,
+  };
+  if !ok_role {
+    return Err(WorkflowError.WrongRole);
+  }
+  if !c.reproduced {
+    return Err(WorkflowError.NotReproduced);
+  }
+  if !issue_validated {
+    return Err(WorkflowError.IssueNotValidated);
+  }
+  return Ok(AuditCase { stage: Stage.IssueFiled, reproduced: true, issue_validated: true, fix_lineage: None, reviewer_lineage: None, review_approved: false });
+}
+
+pub fn propose_fix(c: &AuditCase, role: &Role, fixer_lineage: &Lineage) -> Result<AuditCase, WorkflowError>
+  intent "Issue 化 -> 修正案へ遷移し、修正役の系統を記録する"
+  requires none
+  ensures none
+  effects none
+{
+  if stage_code(&c.stage) != 3 {
+    return Err(WorkflowError.InvalidTransition);
+  }
+  let ok_role = match role {
+    Role.Fixer => true,
+    _ => false,
+  };
+  if !ok_role {
+    return Err(WorkflowError.WrongRole);
+  }
+  let lin = match fixer_lineage {
+    Lineage.Claude => Lineage.Claude,
+    Lineage.Gemini => Lineage.Gemini,
+    Lineage.Codex => Lineage.Codex,
+    Lineage.Human => Lineage.Human,
+  };
+  return Ok(AuditCase { stage: Stage.FixProposed, reproduced: true, issue_validated: true, fix_lineage: Some(lin), reviewer_lineage: None, review_approved: false });
+}
+
+pub fn approve_review(c: &AuditCase, role: &Role, reviewer_lineage: &Lineage, approved: Bool) -> Result<AuditCase, WorkflowError>
+  intent "修正案 -> 別系統レビューへ遷移する（修正役と同一系統の承認は拒否する）"
+  requires none
+  ensures none
+  effects none
+{
+  if stage_code(&c.stage) != 4 {
+    return Err(WorkflowError.InvalidTransition);
+  }
+  let ok_role = match role {
+    Role.Reviewer => true,
+    _ => false,
+  };
+  if !ok_role {
+    return Err(WorkflowError.WrongRole);
+  }
+  let fix_lin_opt = match c.fix_lineage {
+    Some(l) => match l {
+      Lineage.Claude => Some(Lineage.Claude),
+      Lineage.Gemini => Some(Lineage.Gemini),
+      Lineage.Codex => Some(Lineage.Codex),
+      Lineage.Human => Some(Lineage.Human),
+    },
+    None => None,
+  };
+  let fix_lin = fix_lin_opt.ok_or(WorkflowError.InvalidTransition)?;
+  if same_lineage(&fix_lin, &reviewer_lineage) {
+    return Err(WorkflowError.SameLineageApproval);
+  }
+  if !approved {
+    return Err(WorkflowError.ReviewNotApproved);
+  }
+  let rev_lin = match reviewer_lineage {
+    Lineage.Claude => Lineage.Claude,
+    Lineage.Gemini => Lineage.Gemini,
+    Lineage.Codex => Lineage.Codex,
+    Lineage.Human => Lineage.Human,
+  };
+  return Ok(AuditCase { stage: Stage.Reviewed, reproduced: true, issue_validated: true, fix_lineage: Some(fix_lin), reviewer_lineage: Some(rev_lin), review_approved: true });
+}
+
+pub fn finalize_pr(c: &AuditCase, role: &Role) -> Result<AuditCase, WorkflowError>
+  intent "別系統レビュー -> PR へ遷移する（別系統レビュー承認済みのみ）"
+  requires none
+  ensures none
+  effects none
+{
+  if stage_code(&c.stage) != 5 {
+    return Err(WorkflowError.InvalidTransition);
+  }
+  let ok_role = match role {
+    Role.Fixer => true,
+    _ => false,
+  };
+  if !ok_role {
+    return Err(WorkflowError.WrongRole);
+  }
+  if !c.review_approved {
+    return Err(WorkflowError.ReviewNotApproved);
+  }
+  let fix_lin = match c.fix_lineage {
+    Some(l) => match l {
+      Lineage.Claude => Some(Lineage.Claude),
+      Lineage.Gemini => Some(Lineage.Gemini),
+      Lineage.Codex => Some(Lineage.Codex),
+      Lineage.Human => Some(Lineage.Human),
+    },
+    None => None,
+  };
+  let rev_lin = match c.reviewer_lineage {
+    Some(l) => match l {
+      Lineage.Claude => Some(Lineage.Claude),
+      Lineage.Gemini => Some(Lineage.Gemini),
+      Lineage.Codex => Some(Lineage.Codex),
+      Lineage.Human => Some(Lineage.Human),
+    },
+    None => None,
+  };
+  return Ok(AuditCase { stage: Stage.PrReady, reproduced: true, issue_validated: true, fix_lineage: fix_lin, reviewer_lineage: rev_lin, review_approved: true });
+}

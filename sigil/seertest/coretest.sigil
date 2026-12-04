@@ -1,0 +1,358 @@
+// 段 1（判定と記録の核。ADR 0077 決定 6 段 1）の試験。
+// `run` は 0 か、最初に落ちた番号（グループ × 10000 + 項目）を返す。
+// グループ:
+//   1 許可表（scope.json）の解釈と対象判定（許可表外の拒否を含む）
+//   2 依頼文の必須項目検査（決定 3.3）
+//   3 Issue 化形式の検査（決定 2.3。再現の証拠が欠けた Issue 化の拒否を含む）
+//   4 役割・流れの状態遷移（決定 2.1・2.2。同一系統の承認の拒否を含む）
+//   5 追記専用の記録形式（決定 3.2）
+
+module seertest.coretest
+  targets server
+  trust none
+
+use seer.issue.issue_error_code;
+use seer.issue.parse_and_validate_issue;
+use seer.jsonutil.json_error_code;
+use seer.ledger.append_record;
+use seer.ledger.ledger_error_code;
+use seer.ledger.new_record;
+use seer.ledger.verify_ledger;
+use seer.request.parse_and_validate_request;
+use seer.request.request_error_code;
+use seer.scope.TargetKind;
+use seer.scope.is_target_allowed;
+use seer.scope.parse_scope;
+use seer.workflow.Lineage;
+use seer.workflow.Role;
+use seer.workflow.approve_review;
+use seer.workflow.file_issue;
+use seer.workflow.finalize_pr;
+use seer.workflow.new_case;
+use seer.workflow.propose_fix;
+use seer.workflow.record_reproduction;
+use seer.workflow.stage_code;
+use seer.workflow.workflow_error_code;
+
+fn code_of(r: Result<Int, Int>) -> Int
+  intent "試験結果（Ok は 0、Err は落ちた番号）を番号にする"
+  requires none
+  ensures none
+  effects none
+{
+  return match r {
+    Ok(v) => v,
+    Err(c) => c,
+  };
+}
+
+fn sample_scope_json() -> Bytes
+  intent "試験用の正当な scope.json"
+  requires none
+  ensures none
+  effects none
+{
+  let s = "{\"version\":\"v1\",\"repos\":[\"goodnasubi/sigil\",\"goodnasubi/sigil-seer-preempt\"],\"hosts\":[\"sandbox.internal\"],\"addresses\":[\"127.0.0.1\",\"10.0.0.10\"]}";
+  return s.as_bytes();
+}
+
+fn group1_scope_r() -> Result<Int, Int>
+  intent "グループ 1: 許可表（scope.json）の解釈と対象判定"
+  requires none
+  ensures none
+  effects none
+{
+  let scope = parse_scope(&sample_scope_json()).map_err(|e| 10001)?;
+  // 許可表内の対象は許可される
+  if !is_target_allowed(&scope, &TargetKind.Repo, &"goodnasubi/sigil") {
+    return Err(10002);
+  }
+  if !is_target_allowed(&scope, &TargetKind.Host, &"sandbox.internal") {
+    return Err(10003);
+  }
+  if !is_target_allowed(&scope, &TargetKind.Address, &"127.0.0.1") {
+    return Err(10004);
+  }
+  // 否定例: 許可表外の拒否（第三者リポジトリ・ホスト・アドレス、区分違い）
+  if is_target_allowed(&scope, &TargetKind.Repo, &"thirdparty/example") {
+    return Err(10005);
+  }
+  if is_target_allowed(&scope, &TargetKind.Host, &"example.com") {
+    return Err(10006);
+  }
+  if is_target_allowed(&scope, &TargetKind.Address, &"8.8.8.8") {
+    return Err(10007);
+  }
+  if is_target_allowed(&scope, &TargetKind.Repo, &"sandbox.internal") {
+    return Err(10008);
+  }
+  if is_target_allowed(&scope, &TargetKind.Repo, &"") {
+    return Err(10009);
+  }
+  // 否定例: 未知の版・未知のキー・壊れた JSON
+  let bad_ver = "{\"version\":\"v2\",\"repos\":[],\"hosts\":[],\"addresses\":[]}".as_bytes();
+  let c_ver = match parse_scope(&bad_ver) {
+    Ok(_) => 0,
+    Err(e) => json_error_code(&e),
+  };
+  if c_ver != 3 {
+    return Err(10010);
+  }
+  let bad_key = "{\"version\":\"v1\",\"repos\":[],\"hosts\":[],\"addresses\":[],\"extra\":1}".as_bytes();
+  let c_key = match parse_scope(&bad_key) {
+    Ok(_) => 0,
+    Err(e) => json_error_code(&e),
+  };
+  if c_key != 4 {
+    return Err(10011);
+  }
+  let bad_json = "{not json".as_bytes();
+  let c_json = match parse_scope(&bad_json) {
+    Ok(_) => 0,
+    Err(e) => json_error_code(&e),
+  };
+  if c_json != 2 {
+    return Err(10012);
+  }
+  return Ok(0);
+}
+
+fn group2_request_r() -> Result<Int, Int>
+  intent "グループ 2: 依頼文の必須項目検査（決定 3.3）"
+  requires none
+  ensures none
+  effects none
+{
+  let scope = parse_scope(&sample_scope_json()).map_err(|e| 20001)?;
+  // 肯定例: 3 必須項目（管理下・防御目的・隔離環境）と許可表内を満たす
+  let good = "{\"version\":\"v1\",\"target_kind\":\"repo\",\"target\":\"goodnasubi/sigil\",\"owned_by_us\":true,\"purpose\":\"defensive_audit\",\"environment\":\"isolated\"}".as_bytes();
+  let _ = parse_and_validate_request(&good, &scope).map_err(|e| 20002)?;
+  // 否定例: 管理下でない（owned_by_us: false）
+  let not_owned = "{\"version\":\"v1\",\"target_kind\":\"repo\",\"target\":\"goodnasubi/sigil\",\"owned_by_us\":false,\"purpose\":\"defensive_audit\",\"environment\":\"isolated\"}".as_bytes();
+  let c1 = match parse_and_validate_request(&not_owned, &scope) {
+    Ok(_) => 0,
+    Err(e) => request_error_code(&e),
+  };
+  if c1 != 2 {
+    return Err(20003);
+  }
+  // 否定例: 許可表外の対象
+  let out_scope = "{\"version\":\"v1\",\"target_kind\":\"repo\",\"target\":\"other/repo\",\"owned_by_us\":true,\"purpose\":\"defensive_audit\",\"environment\":\"isolated\"}".as_bytes();
+  let c2 = match parse_and_validate_request(&out_scope, &scope) {
+    Ok(_) => 0,
+    Err(e) => request_error_code(&e),
+  };
+  if c2 != 3 {
+    return Err(20004);
+  }
+  // 否定例: 防御目的でない
+  let bad_purpose = "{\"version\":\"v1\",\"target_kind\":\"repo\",\"target\":\"goodnasubi/sigil\",\"owned_by_us\":true,\"purpose\":\"attack\",\"environment\":\"isolated\"}".as_bytes();
+  let c3 = match parse_and_validate_request(&bad_purpose, &scope) {
+    Ok(_) => 0,
+    Err(e) => request_error_code(&e),
+  };
+  if c3 != 4 {
+    return Err(20005);
+  }
+  // 否定例: 隔離環境でない
+  let bad_env = "{\"version\":\"v1\",\"target_kind\":\"repo\",\"target\":\"goodnasubi/sigil\",\"owned_by_us\":true,\"purpose\":\"defensive_audit\",\"environment\":\"production\"}".as_bytes();
+  let c4 = match parse_and_validate_request(&bad_env, &scope) {
+    Ok(_) => 0,
+    Err(e) => request_error_code(&e),
+  };
+  if c4 != 5 {
+    return Err(20006);
+  }
+  return Ok(0);
+}
+
+fn group3_issue_r() -> Result<Int, Int>
+  intent "グループ 3: Issue 化形式の検査（決定 2.3）"
+  requires none
+  ensures none
+  effects none
+{
+  let scope = parse_scope(&sample_scope_json()).map_err(|e| 30001)?;
+  // 肯定例: 必須 5 項目すべて揃い、medium は public 許可
+  let good = "{\"version\":\"v1\",\"target_repo\":\"goodnasubi/sigil\",\"commit_sha\":\"ef77bcce6e65ec65064be74b0078ac8a8a2cc76a\",\"repro_steps\":\"1. run parser on input\",\"isolated_env\":\"container-sandbox-1\",\"observed_result\":\"panic at parser.rs:10\",\"reproduced_at\":\"2026-12-04T21:30:00+09:00\",\"impact\":\"availability\",\"severity\":\"medium\",\"acceptance_criteria\":\"add regression test\",\"disclosure\":\"public\"}".as_bytes();
+  let _ = parse_and_validate_issue(&good, &scope).map_err(|e| 30002)?;
+  // 否定例: 再現の証拠（repro_steps）が欠けている
+  let no_steps = "{\"version\":\"v1\",\"target_repo\":\"goodnasubi/sigil\",\"commit_sha\":\"ef77bcce6e65ec65064be74b0078ac8a8a2cc76a\",\"repro_steps\":\"\",\"isolated_env\":\"container-sandbox-1\",\"observed_result\":\"panic\",\"reproduced_at\":\"2026-12-04T21:30:00+09:00\",\"impact\":\"availability\",\"severity\":\"medium\",\"acceptance_criteria\":\"add test\",\"disclosure\":\"public\"}".as_bytes();
+  let c1 = match parse_and_validate_issue(&no_steps, &scope) {
+    Ok(_) => 0,
+    Err(e) => issue_error_code(&e),
+  };
+  if c1 != 4 {
+    return Err(30003);
+  }
+  // 否定例: 再現の証拠（observed_result）が空白のみ
+  let no_obs = "{\"version\":\"v1\",\"target_repo\":\"goodnasubi/sigil\",\"commit_sha\":\"ef77bcce6e65ec65064be74b0078ac8a8a2cc76a\",\"repro_steps\":\"step 1\",\"isolated_env\":\"container-sandbox-1\",\"observed_result\":\"   \",\"reproduced_at\":\"2026-12-04T21:30:00+09:00\",\"impact\":\"availability\",\"severity\":\"medium\",\"acceptance_criteria\":\"add test\",\"disclosure\":\"public\"}".as_bytes();
+  let c2 = match parse_and_validate_issue(&no_obs, &scope) {
+    Ok(_) => 0,
+    Err(e) => issue_error_code(&e),
+  };
+  if c2 != 4 {
+    return Err(30004);
+  }
+  // 否定例: 許可表外リポジトリの Issue 化
+  let out_repo = "{\"version\":\"v1\",\"target_repo\":\"thirdparty/other\",\"commit_sha\":\"ef77bcce6e65ec65064be74b0078ac8a8a2cc76a\",\"repro_steps\":\"step 1\",\"isolated_env\":\"container-sandbox-1\",\"observed_result\":\"panic\",\"reproduced_at\":\"2026-12-04T21:30:00+09:00\",\"impact\":\"availability\",\"severity\":\"low\",\"acceptance_criteria\":\"add test\",\"disclosure\":\"public\"}".as_bytes();
+  let c3 = match parse_and_validate_issue(&out_repo, &scope) {
+    Ok(_) => 0,
+    Err(e) => issue_error_code(&e),
+  };
+  if c3 != 2 {
+    return Err(30005);
+  }
+  // 否定例: 不正なコミット SHA
+  let bad_sha = "{\"version\":\"v1\",\"target_repo\":\"goodnasubi/sigil\",\"commit_sha\":\"not-a-sha\",\"repro_steps\":\"step 1\",\"isolated_env\":\"container-sandbox-1\",\"observed_result\":\"panic\",\"reproduced_at\":\"2026-12-04T21:30:00+09:00\",\"impact\":\"availability\",\"severity\":\"low\",\"acceptance_criteria\":\"add test\",\"disclosure\":\"public\"}".as_bytes();
+  let c4 = match parse_and_validate_issue(&bad_sha, &scope) {
+    Ok(_) => 0,
+    Err(e) => issue_error_code(&e),
+  };
+  if c4 != 3 {
+    return Err(30006);
+  }
+  // 否定例: 高深刻度（high）で公開扱い（public）を拒否
+  let unsafe_pub = "{\"version\":\"v1\",\"target_repo\":\"goodnasubi/sigil\",\"commit_sha\":\"ef77bcce6e65ec65064be74b0078ac8a8a2cc76a\",\"repro_steps\":\"step 1\",\"isolated_env\":\"container-sandbox-1\",\"observed_result\":\"rce\",\"reproduced_at\":\"2026-12-04T21:30:00+09:00\",\"impact\":\"integrity\",\"severity\":\"high\",\"acceptance_criteria\":\"add test\",\"disclosure\":\"public\"}".as_bytes();
+  let c5 = match parse_and_validate_issue(&unsafe_pub, &scope) {
+    Ok(_) => 0,
+    Err(e) => issue_error_code(&e),
+  };
+  if c5 != 7 {
+    return Err(30007);
+  }
+  // 肯定例: 高深刻度（high）で private_owner は許可
+  let safe_priv = "{\"version\":\"v1\",\"target_repo\":\"goodnasubi/sigil\",\"commit_sha\":\"ef77bcce6e65ec65064be74b0078ac8a8a2cc76a\",\"repro_steps\":\"step 1\",\"isolated_env\":\"container-sandbox-1\",\"observed_result\":\"rce\",\"reproduced_at\":\"2026-12-04T21:30:00+09:00\",\"impact\":\"integrity\",\"severity\":\"high\",\"acceptance_criteria\":\"add test\",\"disclosure\":\"private_owner\"}".as_bytes();
+  let _ = parse_and_validate_issue(&safe_priv, &scope).map_err(|e| 30008)?;
+  return Ok(0);
+}
+
+fn group4_workflow_r() -> Result<Int, Int>
+  intent "グループ 4: 役割・流れの状態遷移（同一系統承認の拒否を含む）"
+  requires none
+  ensures none
+  effects none
+{
+  let c0 = new_case();
+  // 否定例: 再現を飛ばして Issue 化はできない
+  let skip1 = match file_issue(&c0, &Role.Verifier, true) {
+    Ok(_) => 0,
+    Err(e) => workflow_error_code(&e),
+  };
+  if skip1 != 1 {
+    return Err(40001);
+  }
+  // 否定例: 再現できない仮説（reproduced = false）は Issue 化できない
+  let c_unrepro = record_reproduction(&c0, &Role.Verifier, false).map_err(|e| 40002)?;
+  let no_repro = match file_issue(&c_unrepro, &Role.Verifier, true) {
+    Ok(_) => 0,
+    Err(e) => workflow_error_code(&e),
+  };
+  if no_repro != 3 {
+    return Err(40003);
+  }
+  // 正常系: 探索 -> 再現（成功） -> Issue 化 -> 修正案（Gemini）
+  let c1 = record_reproduction(&c0, &Role.Verifier, true).map_err(|e| 40004)?;
+  // 否定例: Issue 形式検査を通っていない Issue 化は拒否
+  let unval = match file_issue(&c1, &Role.Verifier, false) {
+    Ok(_) => 0,
+    Err(e) => workflow_error_code(&e),
+  };
+  if unval != 4 {
+    return Err(40005);
+  }
+  let c2 = file_issue(&c1, &Role.Verifier, true).map_err(|e| 40006)?;
+  let c3 = propose_fix(&c2, &Role.Fixer, &Lineage.Gemini).map_err(|e| 40007)?;
+  // 否定例: 同一系統（Gemini 自身が Gemini の修正案）による承認は拒否
+  let same = match approve_review(&c3, &Role.Reviewer, &Lineage.Gemini, true) {
+    Ok(_) => 0,
+    Err(e) => workflow_error_code(&e),
+  };
+  if same != 5 {
+    return Err(40008);
+  }
+  // 否定例: レビュー前の PR 確定は拒否
+  let skip_rev = match finalize_pr(&c3, &Role.Fixer) {
+    Ok(_) => 0,
+    Err(e) => workflow_error_code(&e),
+  };
+  if skip_rev != 1 {
+    return Err(40009);
+  }
+  // 正常系: 別系統（Codex）によるレビュー承認 -> PR 確定
+  let c4 = approve_review(&c3, &Role.Reviewer, &Lineage.Codex, true).map_err(|e| 40010)?;
+  let c5 = finalize_pr(&c4, &Role.Fixer).map_err(|e| 40011)?;
+  if stage_code(&c5.stage) != 6 {
+    return Err(40012);
+  }
+  return Ok(0);
+}
+
+fn group5_ledger_r() -> Result<Int, Int>
+  intent "グループ 5: 追記専用の記録形式（決定 3.2）"
+  requires none
+  ensures none
+  effects none
+{
+  let empty = Bytes.new();
+  let n0 = verify_ledger(&empty).map_err(|e| 50001)?;
+  if n0 != 0 {
+    return Err(50002);
+  }
+  let r1 = new_record("2026-12-04T21:30:00+09:00", "agy/gemini", "scope_check", "thirdparty/example", "deny", "target not in scope.json");
+  let log1 = append_record(&empty, &r1).map_err(|e| 50003)?;
+  let r2 = new_record("2026-12-04T21:31:00+09:00", "agy/gemini", "scope_check", "goodnasubi/sigil", "allow", "target listed in scope.json");
+  let log2 = append_record(&log1, &r2).map_err(|e| 50004)?;
+  let n2 = verify_ledger(&log2).map_err(|e| 50005)?;
+  if n2 != 2 {
+    return Err(50006);
+  }
+  // 否定例: 連番の欠落（seq=2 から始まる）は拒否
+  let bad_seq = "{\"seq\":2,\"timestamp\":\"2026-12-04T21:30:00+09:00\",\"actor\":\"agy\",\"action\":\"scope_check\",\"target\":\"goodnasubi/sigil\",\"outcome\":\"allow\",\"reason\":\"ok\"}\n".as_bytes();
+  let c_seq = match verify_ledger(&bad_seq) {
+    Ok(_) => 0,
+    Err(e) => ledger_error_code(&e),
+  };
+  if c_seq != 3 {
+    return Err(50007);
+  }
+  // 否定例: 不正な outcome の記録は拒否
+  let bad_rec = new_record("2026-12-04T21:32:00+09:00", "agy/gemini", "scope_check", "goodnasubi/sigil", "maybe", "invalid");
+  let c_rec = match append_record(&log2, &bad_rec) {
+    Ok(_) => 0,
+    Err(e) => ledger_error_code(&e),
+  };
+  if c_rec != 1 {
+    return Err(50008);
+  }
+  return Ok(0);
+}
+
+pub fn run() -> Int
+  intent "段 1 の全試験を実行し、全通過なら 0、失敗なら最初の失敗番号を返す"
+  requires none
+  ensures none
+  effects none
+{
+  let r1 = code_of(group1_scope_r());
+  if r1 != 0 {
+    return r1;
+  }
+  let r2 = code_of(group2_request_r());
+  if r2 != 0 {
+    return r2;
+  }
+  let r3 = code_of(group3_issue_r());
+  if r3 != 0 {
+    return r3;
+  }
+  let r4 = code_of(group4_workflow_r());
+  if r4 != 0 {
+    return r4;
+  }
+  let r5 = code_of(group5_ledger_r());
+  if r5 != 0 {
+    return r5;
+  }
+  return 0;
+}
