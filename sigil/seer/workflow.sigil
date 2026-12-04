@@ -117,6 +117,15 @@ pub fn new_case() -> AuditCase
   return AuditCase { stage: Stage.Explore, reproduced: false, issue_validated: false, fix_lineage: None, reviewer_lineage: None, review_approved: false };
 }
 
+pub fn restore_case(stage: Stage, reproduced: Bool, issue_validated: Bool, fix_lineage: Option<Lineage>, reviewer_lineage: Option<Lineage>, review_approved: Bool) -> AuditCase
+  intent "永続化された状態から監査ケースを復元する"
+  requires none
+  ensures none
+  effects none
+{
+  return AuditCase { stage: stage, reproduced: reproduced, issue_validated: issue_validated, fix_lineage: fix_lineage, reviewer_lineage: reviewer_lineage, review_approved: review_approved };
+}
+
 pub fn record_reproduction(c: &AuditCase, role: &Role, reproduced: Bool) -> Result<AuditCase, WorkflowError>
   intent "探索 -> 再現へ遷移し、再現成否を記録する（検証役のみ）"
   requires none
