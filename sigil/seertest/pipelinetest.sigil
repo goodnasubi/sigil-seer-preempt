@@ -76,7 +76,11 @@ fn test_full_route() -> Result<Int, Int>
   if stage_name(&o3.case_record.stage) != "issue_filed" {
     return Err(108);
   }
-  let o4 = step_propose_fix(&o3.case_record, &o3.ledger, "agy", &Lineage.Gemini, "agy/E/mock-fix-1", "add bounds check", "2026-12-05T02:03:00+09:00").map_err(|e| 109)?;
+  let rt3 = parse_case(&serialize_case(&o3.case_record)).map_err(|e| 118)?;
+  if rt3.issue_repro_steps != "run parser on crafted input in sandbox" || rt3.issue_reproduced_at != "2026-12-05T02:00:00+09:00" || rt3.issue_impact != "availability: parser crash" || rt3.issue_acceptance_criteria != "add bounds check and regression test" || rt3.issue_severity != "medium" || rt3.issue_disclosure != "public" {
+    return Err(119);
+  }
+  let o4 = step_propose_fix(&rt3, &o3.ledger, "agy", &Lineage.Gemini, "agy/E/mock-fix-1", "add bounds check", "2026-12-05T02:03:00+09:00").map_err(|e| 109)?;
   if stage_name(&o4.case_record.stage) != "fix_proposed" {
     return Err(110);
   }
@@ -88,6 +92,10 @@ fn test_full_route() -> Result<Int, Int>
   let o6 = step_finalize_pr(&o5.case_record, &o5.ledger, "agy", "fix: parser bounds check", "2026-12-05T02:05:00+09:00").map_err(|e| 114)?;
   if stage_name(&o6.case_record.stage) != "pr_ready" {
     return Err(115);
+  }
+  let rt6 = parse_case(&serialize_case(&o6.case_record)).map_err(|e| 120)?;
+  if rt6.issue_repro_steps != "run parser on crafted input in sandbox" || rt6.issue_reproduced_at != "2026-12-05T02:00:00+09:00" || rt6.issue_impact != "availability: parser crash" || rt6.issue_acceptance_criteria != "add bounds check and regression test" {
+    return Err(121);
   }
   let count = verify_ledger(&o6.ledger).map_err(|e| 116)?;
   if count != 6 {

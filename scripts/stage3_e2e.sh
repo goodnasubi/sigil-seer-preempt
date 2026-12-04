@@ -93,6 +93,11 @@ expect_ok "ケース1 propose-fix(gemini)" "fix_proposed" "$CLI" propose-fix --c
 expect_ok "ケース1 review(codex, approved)" "reviewed" "$CLI" review --case "$C1" --ledger "$L1" --actor codex --reviewer-lineage codex --approved true --comment "verified fix" --timestamp 2026-12-05T02:04:00+09:00
 expect_ok "ケース1 finalize-pr" "pr_ready" "$CLI" finalize-pr --case "$C1" --ledger "$L1" --actor agy --pr-title "fix: parser bounds check" --timestamp 2026-12-05T02:05:00+09:00
 expect_ok "ケース1 status" "pr_ready" "$CLI" status --case "$C1"
+grep -Fq '"issue_repro_steps":"run mock parser in isolated sandbox"' "$C1" || fail "ケース1 issue_repro_steps が永続化されていない"
+grep -Fq '"issue_reproduced_at":"2026-12-05T02:00:00+09:00"' "$C1" || fail "ケース1 issue_reproduced_at が永続化されていない"
+grep -Fq '"issue_impact":"availability: parser crash"' "$C1" || fail "ケース1 issue_impact が永続化されていない"
+grep -Fq '"issue_acceptance_criteria":"add bounds check and regression test"' "$C1" || fail "ケース1 issue_acceptance_criteria が永続化されていない"
+ok "ケース1 検証済み Issue 報告の全項目がケースに永続化"
 LINES=$(wc -l < "$L1" | tr -d '[:space:]')
 [[ "$LINES" -eq 6 ]] || fail "ケース1 ledger 行数が 6 ではない: $LINES"
 ok "ケース1 ledger 6 件記録"
