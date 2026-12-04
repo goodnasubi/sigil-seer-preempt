@@ -381,8 +381,8 @@ pub fn stop_by_human(sb: &mut Sandbox, operator: &String, reason: &String, times
     return Err(IsolationError.InvalidConfig);
   }
   let sb_id = sb.id.clone();
-  sb.state = SandboxState.StoppedByHuman;
   let _ = log_event(&mut sb, &timestamp, &operator, &"human_stop", &sb_id, &"allow", &reason)?;
+  sb.state = SandboxState.StoppedByHuman;
   return Ok(0);
 }
 

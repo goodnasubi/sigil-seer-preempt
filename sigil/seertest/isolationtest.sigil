@@ -312,6 +312,15 @@ fn group4_human_stop_r() -> Result<Int, Int>
 
   let _ = record_trial(&mut sb, 100, 200, &"2026-12-04T23:33:01+09:00").map_err(|e| 40002)?;
 
+  // 不正な timestamp の停止要求は拒否され、記録なしに StoppedByHuman へ遷移しない
+  let c_bad_ts = match stop_by_human(&mut sb, &"human/owner", &"operator requested stop", &"") {
+    Ok(_) => 0,
+    Err(e) => isolation_error_code(&e),
+  };
+  if c_bad_ts != 12 || sandbox_state_code(&sb.state) != 1 {
+    return Err(40012);
+  }
+
   // 人間が途中で停止する
   let _ = stop_by_human(&mut sb, &"human/owner", &"operator requested stop", &"2026-12-04T23:33:02+09:00").map_err(|e| 40003)?;
   if sandbox_state_code(&sb.state) != 2 {
