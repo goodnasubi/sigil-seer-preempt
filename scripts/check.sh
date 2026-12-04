@@ -60,6 +60,8 @@ if [[ "${CHECK_EVAL:-1}" == "1" ]]; then
   expect_eq "段 3 の試験（評価器）" "$OUT3" 0
   OUT4=$(cd "$SIGIL_ROOT" && timeout 300 "$SIGIL" run --root . seertest/observetest.sigil run 2>&1) || fail "段 4 の試験（評価器）が異常終了またはタイムアウト: $OUT4"
   expect_eq "段 4 の試験（評価器）" "$OUT4" 0
+  OUT5=$(cd "$SIGIL_ROOT" && timeout 300 "$SIGIL" run --root . seertest/verifytest.sigil run 2>&1) || fail "段 5 の試験（評価器）が異常終了またはタイムアウト: $OUT5"
+  expect_eq "段 5 の試験（評価器）" "$OUT5" 0
 fi
 
 NATIVE=${CHECK_NATIVE:-auto}
@@ -79,6 +81,9 @@ if [[ "$NATIVE" == "1" ]]; then
   EXE4="$TMP/native_observetest"
   (cd "$SIGIL_ROOT" && "$SIGIL" build --root . seertest/observetest.sigil run -o "$EXE4" > "$TMP/build4.log" 2>&1) || { cat "$TMP/build4.log" >&2; fail "段 4 ネイティブ出力のビルド"; }
   expect_eq "段 4 の試験（ネイティブ）" "$(timeout 300 "$EXE4" 2>&1)" 0
+  EXE5="$TMP/native_verifytest"
+  (cd "$SIGIL_ROOT" && "$SIGIL" build --root . seertest/verifytest.sigil run -o "$EXE5" > "$TMP/build5.log" 2>&1) || { cat "$TMP/build5.log" >&2; fail "段 5 ネイティブ出力のビルド"; }
+  expect_eq "段 5 の試験（ネイティブ）" "$(timeout 300 "$EXE5" 2>&1)" 0
   CLI_EXE="$TMP/seer-preempt"
   (cd "$SIGIL_ROOT" && "$SIGIL" build --raw-argv --root . seer/cli.sigil main -o "$CLI_EXE" > "$TMP/build_cli.log" 2>&1) || { cat "$TMP/build_cli.log" >&2; fail "CLI ネイティブ出力のビルド"; }
   bash "$ROOT/scripts/stage3_e2e.sh" "$CLI_EXE" || fail "段 3 模擬リポジトリ CLI 通し試験"
