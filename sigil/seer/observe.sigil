@@ -64,12 +64,13 @@ pub enum ObserveError {
   CorruptedLedger,
   NotReproduced,
   InvalidHint,
+  InvalidLabel,
 }
 
 pub fn observe_error_code(e: &ObserveError) -> Int
-  intent "連携エラーの番号（1〜7）"
+  intent "連携エラーの番号（1〜8）"
   requires none
-  ensures 1 <= result && result <= 7
+  ensures 1 <= result && result <= 8
   effects none
 {
   return match e {
@@ -80,6 +81,7 @@ pub fn observe_error_code(e: &ObserveError) -> Int
     ObserveError.CorruptedLedger => 5,
     ObserveError.NotReproduced => 6,
     ObserveError.InvalidHint => 7,
+    ObserveError.InvalidLabel => 8,
   };
 }
 
@@ -97,6 +99,7 @@ pub fn observe_error_name(e: &ObserveError) -> String
     ObserveError.CorruptedLedger => "corrupted_ledger",
     ObserveError.NotReproduced => "not_reproduced",
     ObserveError.InvalidHint => "invalid_hint",
+    ObserveError.InvalidLabel => "invalid_label",
   };
 }
 
@@ -550,8 +553,36 @@ pub fn encode_log_line(ts: &String, level: &String, msg: &String, action: &Strin
   return Ok(render_log_json(&ts, &level, &tiny, &action, &outcome, &stage, true));
 }
 
+fn normalize_metric_label_value(key: &String, val: &String) -> Result<String, ObserveError>
+  intent "許可されたメトリクスラベルキーのみを通し、秘密を含む入力を拒否し、値を有限語彙へ正規化する"
+  requires none
+  ensures none
+  effects none
+{
+  if contains_secret(&key) || contains_secret(&val) {
+    return Err(ObserveError.InvalidLabel);
+  }
+  let k = key.clone();
+  if k == "action" {
+    return Ok(norm_action(&val));
+  }
+  if k == "outcome" {
+    return Ok(norm_outcome(&val));
+  }
+  if k == "stage" {
+    return Ok(norm_stage(&val));
+  }
+  if k == "severity" {
+    return Ok(norm_severity(&val));
+  }
+  if k == "pattern_kind" {
+    return Ok(norm_pattern_kind(&val));
+  }
+  return Err(ObserveError.InvalidLabel);
+}
+
 pub fn encode_metric_line(ts: &String, name: &String, metric_type: &String, value: Int, label_keys: &List<String>, label_vals: &List<String>) -> Result<Bytes, ObserveError>
-  intent "ADR 0067 決定 3 に沿った NDJSON メトリクス 1 行を生成する（component 正規化・ラベル上限 10）"
+  intent "ADR 0067 決定 3 に沿った NDJSON メトリクス 1 行を生成する（component 正規化・ラベル上限 10・許可ラベル検証・有限語彙正規化・秘密拒否）"
   requires value >= 0
   ensures none
   effects none
@@ -592,10 +623,11 @@ pub fn encode_metric_line(ts: &String, name: &String, metric_type: &String, valu
     let k = label_keys.get(j).map(|s| s.clone()).unwrap_or("");
     let v = label_vals.get(j).map(|s| s.clone()).unwrap_or("");
     if k != "component" {
+      let safe_v = normalize_metric_label_value(&k, &v)?;
       let _ = append_str(&mut out, &",");
       let _ = append_json_string(&mut out, &k);
       let _ = append_str(&mut out, &":");
-      let _ = append_json_string(&mut out, &v);
+      let _ = append_json_string(&mut out, &safe_v);
     }
     j = j + 1;
   }

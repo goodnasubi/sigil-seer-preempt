@@ -232,8 +232,50 @@ fn test_metrics_and_cardinality() -> Result<Int, Int>
   if !has_substr(&mline, &"\"labels\":{\"component\":\"sigil-seer-preempt\",\"outcome\":\"allow\"}") {
     return Err(305);
   }
+  // 公開 API encode_metric_line 自体が秘密・未許可キーを拒否し、高カーディナリティ値を有限語彙へ正規化すること
+  let mut k_tok = List.new();
+  k_tok.push("token");
+  let mut v_tok = List.new();
+  v_tok.push("ghp_abcdef");
+  let c_tok = match encode_metric_line(&"2026-12-05T03:50:00Z", &"seer_preempt_test_total", &"counter", 1, &k_tok, &v_tok) {
+    Ok(_) => 0,
+    Err(e) => observe_error_code(&e),
+  };
+  if c_tok != 8 {
+    return Err(314);
+  }
+  let mut k_secv = List.new();
+  k_secv.push("outcome");
+  let mut v_secv = List.new();
+  v_secv.push("ghp_secret123");
+  let c_secv = match encode_metric_line(&"2026-12-05T03:50:00Z", &"seer_preempt_test_total", &"counter", 1, &k_secv, &v_secv) {
+    Ok(_) => 0,
+    Err(e) => observe_error_code(&e),
+  };
+  if c_secv != 8 {
+    return Err(315);
+  }
+  let mut k_cid = List.new();
+  k_cid.push("case_id");
+  let mut v_cid = List.new();
+  v_cid.push("case-123");
+  let c_cid = match encode_metric_line(&"2026-12-05T03:50:00Z", &"seer_preempt_test_total", &"counter", 1, &k_cid, &v_cid) {
+    Ok(_) => 0,
+    Err(e) => observe_error_code(&e),
+  };
+  if c_cid != 8 {
+    return Err(316);
+  }
   let sha = "0123456789abcdef0123456789abcdef01234567";
   let path = "/home/user/secret/file.sigil";
+  let mut k_stg = List.new();
+  k_stg.push("stage");
+  let mut v_stg = List.new();
+  v_stg.push(sha.clone());
+  let m_stg = encode_metric_line(&"2026-12-05T03:50:00Z", &"seer_preempt_test_total", &"counter", 1, &k_stg, &v_stg).map_err(|e| 317)?;
+  if has_substr(&m_stg, &sha) || !has_substr(&m_stg, &"\"stage\":\"other\"") {
+    return Err(318);
+  }
   if norm_action(&sha) != "other" || norm_action(&path) != "other" {
     return Err(306);
   }
