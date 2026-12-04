@@ -172,7 +172,15 @@ fn is_mock_credential(label: &String) -> Bool
   if b.get(4).unwrap_or(0) != 58 {
     return false;
   }
-  return true;
+  let mut i = 5;
+  let mut has_non_space = false;
+  while i < b.byte_len() {
+    if b.get(i).unwrap_or(32) != 32 {
+      has_non_space = true;
+    }
+    i = i + 1;
+  }
+  return has_non_space;
 }
 
 pub struct Sandbox {
@@ -261,7 +269,11 @@ pub fn check_egress(sb: &mut Sandbox, scope: &AuditScope, kind: &TargetKind, des
   }
   let actor = sb.actor.clone();
   if !is_active(&sb) {
-    let _ = log_event(&mut sb, &timestamp, &actor, &"egress_check", &dest, &"deny", &"sandbox is not active")?;
+    let target_label = match is_nonempty_single_line(&dest, 256) {
+      true => dest.clone(),
+      false => "invalid",
+    };
+    let _ = log_event(&mut sb, &timestamp, &actor, &"egress_check", &target_label, &"deny", &"sandbox is not active")?;
     return Err(IsolationError.SandboxNotActive);
   }
   if !is_nonempty_single_line(&dest, 256) {
@@ -343,24 +355,24 @@ pub fn record_trial(sb: &mut Sandbox, delta_ms: Int, delta_bytes: Int, timestamp
     let _ = log_event(&mut sb, &timestamp, &actor, &"trial", &hyp, &"deny", &"negative duration or output bytes")?;
     return Err(IsolationError.InvalidDelta);
   }
+  if sb.attempts >= sb.limits.max_attempts {
+    sb.state = SandboxState.StoppedByLimit;
+    let _ = log_event(&mut sb, &timestamp, &actor, &"trial_abort", &hyp, &"deny", &"attempt limit exceeded; auto-stopped");
+    return Err(IsolationError.LimitExceededAttempts);
+  }
+  if delta_ms > sb.limits.max_elapsed_ms - sb.elapsed_ms {
+    sb.state = SandboxState.StoppedByLimit;
+    let _ = log_event(&mut sb, &timestamp, &actor, &"trial_abort", &hyp, &"deny", &"elapsed time limit exceeded; auto-stopped");
+    return Err(IsolationError.LimitExceededTime);
+  }
+  if delta_bytes > sb.limits.max_output_bytes - sb.output_bytes {
+    sb.state = SandboxState.StoppedByLimit;
+    let _ = log_event(&mut sb, &timestamp, &actor, &"trial_abort", &hyp, &"deny", &"output bytes limit exceeded; auto-stopped");
+    return Err(IsolationError.LimitExceededOutput);
+  }
   let next_attempts = sb.attempts + 1;
   let next_ms = sb.elapsed_ms + delta_ms;
   let next_bytes = sb.output_bytes + delta_bytes;
-  if next_attempts > sb.limits.max_attempts {
-    let _ = log_event(&mut sb, &timestamp, &actor, &"trial_abort", &hyp, &"deny", &"attempt limit exceeded; auto-stopped")?;
-    sb.state = SandboxState.StoppedByLimit;
-    return Err(IsolationError.LimitExceededAttempts);
-  }
-  if next_ms > sb.limits.max_elapsed_ms {
-    let _ = log_event(&mut sb, &timestamp, &actor, &"trial_abort", &hyp, &"deny", &"elapsed time limit exceeded; auto-stopped")?;
-    sb.state = SandboxState.StoppedByLimit;
-    return Err(IsolationError.LimitExceededTime);
-  }
-  if next_bytes > sb.limits.max_output_bytes {
-    let _ = log_event(&mut sb, &timestamp, &actor, &"trial_abort", &hyp, &"deny", &"output bytes limit exceeded; auto-stopped")?;
-    sb.state = SandboxState.StoppedByLimit;
-    return Err(IsolationError.LimitExceededOutput);
-  }
   let _ = log_event(&mut sb, &timestamp, &actor, &"trial", &hyp, &"allow", &"trial within limits")?;
   sb.attempts = next_attempts;
   sb.elapsed_ms = next_ms;
@@ -380,9 +392,12 @@ pub fn stop_by_human(sb: &mut Sandbox, operator: &String, reason: &String, times
   if !is_nonempty_single_line(&operator, 128) || !is_nonempty_single_line(&reason, 512) {
     return Err(IsolationError.InvalidConfig);
   }
+  if !is_nonempty_single_line(&timestamp, 64) {
+    return Err(IsolationError.LedgerFailure);
+  }
   let sb_id = sb.id.clone();
-  let _ = log_event(&mut sb, &timestamp, &operator, &"human_stop", &sb_id, &"allow", &reason)?;
   sb.state = SandboxState.StoppedByHuman;
+  let _ = log_event(&mut sb, &timestamp, &operator, &"human_stop", &sb_id, &"allow", &reason);
   return Ok(0);
 }
 
@@ -398,8 +413,11 @@ pub fn destroy_sandbox(sb: &mut Sandbox, actor: &String, timestamp: &String) -> 
   if !is_nonempty_single_line(&actor, 128) {
     return Err(IsolationError.InvalidConfig);
   }
+  if !is_nonempty_single_line(&timestamp, 64) {
+    return Err(IsolationError.LedgerFailure);
+  }
   let sb_id = sb.id.clone();
-  let _ = log_event(&mut sb, &timestamp, &actor, &"sandbox_destroy", &sb_id, &"allow", &"sandbox destroyed; evidence preserved")?;
   sb.state = SandboxState.Destroyed;
+  let _ = log_event(&mut sb, &timestamp, &actor, &"sandbox_destroy", &sb_id, &"allow", &"sandbox destroyed; evidence preserved");
   return Ok(sb.ledger.clone());
 }

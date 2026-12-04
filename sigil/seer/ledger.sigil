@@ -28,6 +28,15 @@ pub fn max_ledger_line_bytes() -> Int
   return 8192;
 }
 
+pub fn max_ledger_bytes() -> Int
+  intent "記録全体の最大バイト数（1 MiB）"
+  requires none
+  ensures result == 1048576
+  effects none
+{
+  return 1048576;
+}
+
 pub enum LedgerError {
   InvalidRecord,
   CorruptedLedger,
@@ -130,6 +139,9 @@ pub fn verify_ledger(log: &Bytes) -> Result<Int, LedgerError>
   if n == 0 {
     return Ok(0);
   }
+  if n > max_ledger_bytes() {
+    return Err(LedgerError.CorruptedLedger);
+  }
   let mut i = 0;
   let mut line = Bytes.new();
   let mut count = 0;
@@ -143,6 +155,9 @@ pub fn verify_ledger(log: &Bytes) -> Result<Int, LedgerError>
       let _ = validate_line(&line, count)?;
       line = Bytes.new();
     } else {
+      if line.byte_len() >= max_ledger_line_bytes() {
+        return Err(LedgerError.CorruptedLedger);
+      }
       line.push(c);
     }
     i = i + 1;
@@ -192,6 +207,9 @@ pub fn append_record(existing: &Bytes, r: &AuditRecord) -> Result<Bytes, LedgerE
 {
   let count = verify_ledger(&existing)?;
   let line = encode_record_line(count + 1, &r)?;
+  if existing.byte_len() > max_ledger_bytes() - line.byte_len() {
+    return Err(LedgerError.InvalidRecord);
+  }
   let mut out = Bytes.new();
   let _ = append_bytes(&mut out, &existing);
   let _ = append_bytes(&mut out, &line);

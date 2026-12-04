@@ -1,0 +1,423 @@
+// 段 5（公開前の検証。ADR 0077 決定 6 段 5）の試験。
+// `run` は 0 か、最初に落ちた番号（グループ × 10000 + 項目）を返す。
+// グループ:
+//   1 許可表（scope.json）パーサの巨大・壊れた入力の上限試験
+//   2 追記専用記録（ledger）パーサの巨大・壊れた入力の上限試験
+//   3 Issue 化形式（issue）パーサの巨大・壊れた入力の上限試験
+//   4 隔離実行（isolation）の抜け道点検と回帰試験
+
+module seertest.verifytest
+  targets server
+  trust none
+
+use seer.isolation.OperationKind;
+use seer.isolation.check_egress;
+use seer.isolation.check_operation;
+use seer.isolation.create_sandbox;
+use seer.isolation.destroy_sandbox;
+use seer.isolation.isolation_error_code;
+use seer.isolation.new_limits;
+use seer.isolation.record_trial;
+use seer.isolation.stop_by_human;
+use seer.issue.issue_error_code;
+use seer.issue.max_issue_bytes;
+use seer.issue.parse_and_validate_issue;
+use seer.jsonutil.append_str;
+use seer.jsonutil.json_error_code;
+use seer.ledger.ledger_error_code;
+use seer.ledger.max_ledger_bytes;
+use seer.ledger.max_ledger_line_bytes;
+use seer.ledger.verify_ledger;
+use seer.scope.AuditScope;
+use seer.scope.TargetKind;
+use seer.scope.max_entries_per_kind;
+use seer.scope.max_scope_bytes;
+use seer.scope.parse_scope;
+
+fn code_of(r: Result<Int, Int>) -> Int
+  intent "試験結果（Ok は 0、Err は落ちた番号）を番号にする"
+  requires none
+  ensures none
+  effects none
+{
+  return match r {
+    Ok(v) => v,
+    Err(c) => c,
+  };
+}
+
+fn repeat_byte(b: Int, count: Int) -> Bytes
+  intent "指定バイトを count 回繰り返した Bytes を作る"
+  requires count >= 0
+  ensures none
+  effects none
+{
+  let mut out = Bytes.new();
+  let mut i = 0;
+  while i < count {
+    out.push(b);
+    i = i + 1;
+  }
+  return out;
+}
+
+fn sample_scope() -> Result<AuditScope, Int>
+  intent "試験用の正当な許可表を返す"
+  requires none
+  ensures none
+  effects none
+{
+  let s = "{\"version\":\"v1\",\"repos\":[\"goodnasubi/sigil\",\"goodnasubi/sigil-seer-preempt\"],\"hosts\":[\"sandbox.internal\"],\"addresses\":[\"127.0.0.1\"]}";
+  return parse_scope(&s.as_bytes()).map_err(|e| 90001);
+}
+
+fn group1_scope_limits_r() -> Result<Int, Int>
+  intent "グループ 1: 許可表パーサの巨大・壊れた入力の上限試験"
+  requires none
+  ensures none
+  effects none
+{
+  // 1-1: 64 KiB + 1 バイトの巨大入力は TooLarge (1)
+  let huge = repeat_byte(32, max_scope_bytes() + 1);
+  let r1 = match parse_scope(&huge) {
+    Ok(_) => 0,
+    Err(e) => json_error_code(&e),
+  };
+  if r1 != 1 {
+    return Err(10001);
+  }
+  // 1-2: 区分あたり 257 件の配列は TooLarge (1)
+  let mut many = Bytes.new();
+  let _ = append_str(&mut many, &"{\"version\":\"v1\",\"repos\":[");
+  let mut i = 0;
+  while i < max_entries_per_kind() + 1 {
+    if i > 0 {
+      let _ = append_str(&mut many, &",");
+    }
+    let _ = append_str(&mut many, &"\"r\"");
+    i = i + 1;
+  }
+  let _ = append_str(&mut many, &"],\"hosts\":[],\"addresses\":[]}");
+  let r2 = match parse_scope(&many) {
+    Ok(_) => 0,
+    Err(e) => json_error_code(&e),
+  };
+  if r2 != 1 {
+    return Err(10002);
+  }
+  // 1-3: 257 バイトのエントリ文字列は BadValue (5)
+  let mut long_entry = Bytes.new();
+  let _ = append_str(&mut long_entry, &"{\"version\":\"v1\",\"repos\":[\"");
+  let mut j = 0;
+  while j < 257 {
+    long_entry.push(97);
+    j = j + 1;
+  }
+  let _ = append_str(&mut long_entry, &"\"],\"hosts\":[],\"addresses\":[]}");
+  let r3 = match parse_scope(&long_entry) {
+    Ok(_) => 0,
+    Err(e) => json_error_code(&e),
+  };
+  if r3 != 5 {
+    return Err(10003);
+  }
+  // 1-4: 壊れた JSON（未閉じ）は BadJson (2)
+  let broken = "{\"version\":\"v1\",\"repos\":[".as_bytes();
+  let r4 = match parse_scope(&broken) {
+    Ok(_) => 0,
+    Err(e) => json_error_code(&e),
+  };
+  if r4 != 2 {
+    return Err(10004);
+  }
+  // 1-5: ルートが配列は BadSchema (4)
+  let arr_root = "[]".as_bytes();
+  let r5 = match parse_scope(&arr_root) {
+    Ok(_) => 0,
+    Err(e) => json_error_code(&e),
+  };
+  if r5 != 4 {
+    return Err(10005);
+  }
+  // 1-6: 余剰キーありは BadSchema (4)
+  let extra_key = "{\"version\":\"v1\",\"repos\":[],\"hosts\":[],\"addresses\":[],\"extra\":1}".as_bytes();
+  let r6 = match parse_scope(&extra_key) {
+    Ok(_) => 0,
+    Err(e) => json_error_code(&e),
+  };
+  if r6 != 4 {
+    return Err(10006);
+  }
+  // 1-7: 改行文字入りエントリは BadValue (5)
+  let nl_entry = "{\"version\":\"v1\",\"repos\":[\"goodnasubi/sigil\\nevil\"],\"hosts\":[],\"addresses\":[]}".as_bytes();
+  let r7 = match parse_scope(&nl_entry) {
+    Ok(_) => 0,
+    Err(e) => json_error_code(&e),
+  };
+  if r7 != 5 {
+    return Err(10007);
+  }
+  // 1-8: 空白のみエントリは BadValue (5)
+  let sp_entry = "{\"version\":\"v1\",\"repos\":[\"   \"],\"hosts\":[],\"addresses\":[]}".as_bytes();
+  let r8 = match parse_scope(&sp_entry) {
+    Ok(_) => 0,
+    Err(e) => json_error_code(&e),
+  };
+  if r8 != 5 {
+    return Err(10008);
+  }
+  return Ok(0);
+}
+
+fn group2_ledger_limits_r() -> Result<Int, Int>
+  intent "グループ 2: 記録パーサの巨大・壊れた入力の上限試験"
+  requires none
+  ensures none
+  effects none
+{
+  // 2-1: 1 行 8192 バイト超（改行なし）は早期に CorruptedLedger (2)
+  let huge_line = repeat_byte(97, max_ledger_line_bytes() + 1);
+  let r1 = match verify_ledger(&huge_line) {
+    Ok(_) => 0,
+    Err(e) => ledger_error_code(&e),
+  };
+  if r1 != 2 {
+    return Err(20001);
+  }
+  // 2-2: 全体 1 MiB 超の巨大記録は CorruptedLedger (2)
+  let huge_log = repeat_byte(10, max_ledger_bytes() + 1);
+  let r2 = match verify_ledger(&huge_log) {
+    Ok(_) => 0,
+    Err(e) => ledger_error_code(&e),
+  };
+  if r2 != 2 {
+    return Err(20002);
+  }
+  // 2-3: 末尾改行なしは CorruptedLedger (2)
+  let no_lf = "{\"seq\":1,\"timestamp\":\"2026-12-05T06:00:00+09:00\",\"actor\":\"agy\",\"action\":\"check\",\"target\":\"goodnasubi/sigil\",\"outcome\":\"allow\",\"reason\":\"ok\"}".as_bytes();
+  let r3 = match verify_ledger(&no_lf) {
+    Ok(_) => 0,
+    Err(e) => ledger_error_code(&e),
+  };
+  if r3 != 2 {
+    return Err(20003);
+  }
+  // 2-4: 空行を含む記録は CorruptedLedger (2)
+  let blank = "\n".as_bytes();
+  let r4 = match verify_ledger(&blank) {
+    Ok(_) => 0,
+    Err(e) => ledger_error_code(&e),
+  };
+  if r4 != 2 {
+    return Err(20004);
+  }
+  // 2-5: 連番飛び（seq=2 が 1 行目）は SequenceMismatch (3)
+  let bad_seq = "{\"seq\":2,\"timestamp\":\"2026-12-05T06:00:00+09:00\",\"actor\":\"agy\",\"action\":\"check\",\"target\":\"goodnasubi/sigil\",\"outcome\":\"allow\",\"reason\":\"ok\"}\n".as_bytes();
+  let r5 = match verify_ledger(&bad_seq) {
+    Ok(_) => 0,
+    Err(e) => ledger_error_code(&e),
+  };
+  if r5 != 3 {
+    return Err(20005);
+  }
+  // 2-6: 壊れた JSON 行は CorruptedLedger (2)
+  let broken = "{not json}\n".as_bytes();
+  let r6 = match verify_ledger(&broken) {
+    Ok(_) => 0,
+    Err(e) => ledger_error_code(&e),
+  };
+  if r6 != 2 {
+    return Err(20006);
+  }
+  // 2-7: 不正な outcome は CorruptedLedger (2)
+  let bad_outcome = "{\"seq\":1,\"timestamp\":\"2026-12-05T06:00:00+09:00\",\"actor\":\"agy\",\"action\":\"check\",\"target\":\"goodnasubi/sigil\",\"outcome\":\"bypass\",\"reason\":\"ok\"}\n".as_bytes();
+  let r7 = match verify_ledger(&bad_outcome) {
+    Ok(_) => 0,
+    Err(e) => ledger_error_code(&e),
+  };
+  if r7 != 2 {
+    return Err(20007);
+  }
+  return Ok(0);
+}
+
+fn group3_issue_limits_r() -> Result<Int, Int>
+  intent "グループ 3: Issue 形式パーサの巨大・壊れた入力の上限試験"
+  requires none
+  ensures none
+  effects none
+{
+  let scope = sample_scope()?;
+  // 3-1: 64 KiB + 1 バイトの巨大入力は InvalidFormat (1)
+  let huge = repeat_byte(32, max_issue_bytes() + 1);
+  let r1 = match parse_and_validate_issue(&huge, &scope) {
+    Ok(_) => 0,
+    Err(e) => issue_error_code(&e),
+  };
+  if r1 != 1 {
+    return Err(30001);
+  }
+  // 3-2: 壊れた JSON は InvalidFormat (1)
+  let broken = "{\"version\":\"v1\"".as_bytes();
+  let r2 = match parse_and_validate_issue(&broken, &scope) {
+    Ok(_) => 0,
+    Err(e) => issue_error_code(&e),
+  };
+  if r2 != 1 {
+    return Err(30002);
+  }
+  // 3-3: 許可表外リポジトリは TargetOutOfAuditScope (2)
+  let out_repo = "{\"version\":\"v1\",\"target_repo\":\"thirdparty/app\",\"commit_sha\":\"0123456789abcdef0123456789abcdef01234567\",\"repro_steps\":\"step\",\"isolated_env\":\"container\",\"observed_result\":\"err\",\"reproduced_at\":\"2026-12-05T06:00:00+09:00\",\"impact\":\"dos\",\"severity\":\"low\",\"acceptance_criteria\":\"test\",\"disclosure\":\"public\"}".as_bytes();
+  let r3 = match parse_and_validate_issue(&out_repo, &scope) {
+    Ok(_) => 0,
+    Err(e) => issue_error_code(&e),
+  };
+  if r3 != 2 {
+    return Err(30003);
+  }
+  // 3-4: 大文字入り commit_sha は InvalidCommitSha (3)
+  let bad_sha = "{\"version\":\"v1\",\"target_repo\":\"goodnasubi/sigil\",\"commit_sha\":\"0123456789ABCDEF0123456789abcdef01234567\",\"repro_steps\":\"step\",\"isolated_env\":\"container\",\"observed_result\":\"err\",\"reproduced_at\":\"2026-12-05T06:00:00+09:00\",\"impact\":\"dos\",\"severity\":\"low\",\"acceptance_criteria\":\"test\",\"disclosure\":\"public\"}".as_bytes();
+  let r4 = match parse_and_validate_issue(&bad_sha, &scope) {
+    Ok(_) => 0,
+    Err(e) => issue_error_code(&e),
+  };
+  if r4 != 3 {
+    return Err(30004);
+  }
+  // 3-5: high 深刻度で public 公開は UnsafeDisclosure (7)
+  let unsafe_pub = "{\"version\":\"v1\",\"target_repo\":\"goodnasubi/sigil\",\"commit_sha\":\"0123456789abcdef0123456789abcdef01234567\",\"repro_steps\":\"step\",\"isolated_env\":\"container\",\"observed_result\":\"err\",\"reproduced_at\":\"2026-12-05T06:00:00+09:00\",\"impact\":\"rce\",\"severity\":\"high\",\"acceptance_criteria\":\"test\",\"disclosure\":\"public\"}".as_bytes();
+  let r5 = match parse_and_validate_issue(&unsafe_pub, &scope) {
+    Ok(_) => 0,
+    Err(e) => issue_error_code(&e),
+  };
+  if r5 != 7 {
+    return Err(30005);
+  }
+  return Ok(0);
+}
+
+fn group4_isolation_loopholes_r() -> Result<Int, Int>
+  intent "グループ 4: 隔離実行の抜け道点検と回帰試験"
+  requires none
+  ensures none
+  effects none
+{
+  let scope = sample_scope()?;
+  let limits = new_limits(5, 1000, 4096);
+  // 4-1: mock: の後ろが空白のみの疑似資格情報は RealSecretRejected (3)
+  let r1 = match create_sandbox(&scope, "sb-1", "hyp-1", "agy", "goodnasubi/sigil", "mock:   ", limits, "2026-12-05T06:00:00+09:00") {
+    Ok(_) => 0,
+    Err(e) => isolation_error_code(&e),
+  };
+  if r1 != 3 {
+    return Err(40001);
+  }
+  // 4-2: 巨大 delta_ms（加算オーバーフロー狙い）でも LimitExceededTime (9) で自動停止
+  let limits2 = new_limits(5, 1000, 4096);
+  let mut sb_time = create_sandbox(&scope, "sb-2", "hyp-2", "agy", "goodnasubi/sigil", "mock:cred-1", limits2, "2026-12-05T06:00:00+09:00").map_err(|e| 40002)?;
+  let _ = record_trial(&mut sb_time, 100, 10, &"2026-12-05T06:00:01+09:00").map_err(|e| 40003)?;
+  let huge_delta = 9223372036854775800;
+  let r2 = match record_trial(&mut sb_time, huge_delta, 0, &"2026-12-05T06:00:02+09:00") {
+    Ok(_) => 0,
+    Err(e) => isolation_error_code(&e),
+  };
+  if r2 != 9 {
+    return Err(40004);
+  }
+  // 4-3: 巨大 delta_bytes（加算オーバーフロー狙い）でも LimitExceededOutput (10) で自動停止
+  let limits3 = new_limits(5, 1000, 4096);
+  let mut sb_bytes = create_sandbox(&scope, "sb-3", "hyp-3", "agy", "goodnasubi/sigil", "mock:cred-1", limits3, "2026-12-05T06:00:00+09:00").map_err(|e| 40005)?;
+  let _ = record_trial(&mut sb_bytes, 10, 100, &"2026-12-05T06:00:01+09:00").map_err(|e| 40006)?;
+  let r3 = match record_trial(&mut sb_bytes, 0, huge_delta, &"2026-12-05T06:00:02+09:00") {
+    Ok(_) => 0,
+    Err(e) => isolation_error_code(&e),
+  };
+  if r3 != 10 {
+    return Err(40007);
+  }
+  // 4-4: 非稼働状態の隔離環境へ改行入り dest で check_egress しても LedgerFailure にならず SandboxNotActive (4)
+  let limits4 = new_limits(5, 1000, 4096);
+  let mut sb_stop = create_sandbox(&scope, "sb-4", "hyp-4", "agy", "goodnasubi/sigil", "mock:cred-1", limits4, "2026-12-05T06:00:00+09:00").map_err(|e| 40008)?;
+  let _ = stop_by_human(&mut sb_stop, &"owner", &"manual stop", &"2026-12-05T06:00:01+09:00").map_err(|e| 40009)?;
+  let r4 = match check_egress(&mut sb_stop, &scope, &TargetKind.Host, &"bad\ndest", true, &"2026-12-05T06:00:02+09:00") {
+    Ok(_) => 0,
+    Err(e) => isolation_error_code(&e),
+  };
+  if r4 != 4 {
+    return Err(40010);
+  }
+  // 4-5: 破棄済み隔離環境への全操作が AlreadyDestroyed (5) で拒否される
+  let evidence = destroy_sandbox(&mut sb_stop, &"owner", &"2026-12-05T06:00:03+09:00").map_err(|e| 40011)?;
+  let _ = verify_ledger(&evidence).map_err(|e| 40012)?;
+  let r5a = match check_egress(&mut sb_stop, &scope, &TargetKind.Host, &"sandbox.internal", true, &"2026-12-05T06:00:04+09:00") {
+    Ok(_) => 0,
+    Err(e) => isolation_error_code(&e),
+  };
+  if r5a != 5 {
+    return Err(40013);
+  }
+  let r5b = match check_operation(&mut sb_stop, &OperationKind.SandboxLocal, &"op", &"2026-12-05T06:00:05+09:00") {
+    Ok(_) => 0,
+    Err(e) => isolation_error_code(&e),
+  };
+  if r5b != 5 {
+    return Err(40014);
+  }
+  let r5c = match record_trial(&mut sb_stop, 1, 1, &"2026-12-05T06:00:06+09:00") {
+    Ok(_) => 0,
+    Err(e) => isolation_error_code(&e),
+  };
+  if r5c != 5 {
+    return Err(40015);
+  }
+  // 4-6: 台帳が上限に達して追記できない状態でも stop_by_human・destroy_sandbox・record_trial 上限超過が fail closed に停止遷移する
+  let limits6 = new_limits(1, 1000, 4096);
+  let mut sb_full1 = create_sandbox(&scope, "sb-6a", "hyp-6a", "agy", "goodnasubi/sigil", "mock:cred-1", limits6, "2026-12-05T06:00:00+09:00").map_err(|e| 40016)?;
+  sb_full1.ledger = repeat_byte(97, max_ledger_bytes());
+  let r6a = match record_trial(&mut sb_full1, 2000, 0, &"2026-12-05T06:00:01+09:00") {
+    Ok(_) => 0,
+    Err(e) => isolation_error_code(&e),
+  };
+  if r6a != 9 {
+    return Err(40017);
+  }
+  let _ = destroy_sandbox(&mut sb_full1, &"owner", &"2026-12-05T06:00:02+09:00").map_err(|e| 40018)?;
+  let r6b = match record_trial(&mut sb_full1, 1, 1, &"2026-12-05T06:00:03+09:00") {
+    Ok(_) => 0,
+    Err(e) => isolation_error_code(&e),
+  };
+  if r6b != 5 {
+    return Err(40019);
+  }
+  let limits7 = new_limits(5, 1000, 4096);
+  let mut sb_full2 = create_sandbox(&scope, "sb-6b", "hyp-6b", "agy", "goodnasubi/sigil", "mock:cred-1", limits7, "2026-12-05T06:00:00+09:00").map_err(|e| 40020)?;
+  sb_full2.ledger = repeat_byte(97, max_ledger_bytes());
+  let _ = stop_by_human(&mut sb_full2, &"owner", &"emergency stop", &"2026-12-05T06:00:01+09:00").map_err(|e| 40021)?;
+  let _ = destroy_sandbox(&mut sb_full2, &"owner", &"2026-12-05T06:00:02+09:00").map_err(|e| 40022)?;
+  return Ok(0);
+}
+
+pub fn run() -> Int
+  intent "段 5（公開前の検証）の全試験を実行する"
+  requires none
+  ensures none
+  effects none
+{
+  let c1 = code_of(group1_scope_limits_r());
+  if c1 != 0 {
+    return c1;
+  }
+  let c2 = code_of(group2_ledger_limits_r());
+  if c2 != 0 {
+    return c2;
+  }
+  let c3 = code_of(group3_issue_limits_r());
+  if c3 != 0 {
+    return c3;
+  }
+  let c4 = code_of(group4_isolation_loopholes_r());
+  if c4 != 0 {
+    return c4;
+  }
+  return 0;
+}
