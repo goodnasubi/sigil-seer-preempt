@@ -279,6 +279,25 @@ fn group3_limits_r() -> Result<Int, Int>
   let ev_b = destroy_sandbox(&mut sb_b, &"agy/gemini", &"2026-12-04T23:32:23+09:00").map_err(|e| 30022)?;
   let _ = verify_ledger(&ev_b).map_err(|e| 30023)?;
 
+  // 3d: 不正な timestamp で記録に失敗した試行はカウンタを進めず、有効な timestamp での再試行で二重課金されない
+  let mut sb_ts = create_sandbox(&scope, "sb-023", "hyp-023", "agy/gemini", "goodnasubi/sigil", "mock:lim-ts", new_limits(2, 500, 1024), "2026-12-04T23:32:30+09:00").map_err(|e| 30024)?;
+  let c_bad_ts = match record_trial(&mut sb_ts, 200, 400, &"") {
+    Ok(_) => 0,
+    Err(e) => isolation_error_code(&e),
+  };
+  if c_bad_ts != 12 || sb_ts.attempts != 0 || sb_ts.elapsed_ms != 0 || sb_ts.output_bytes != 0 || sandbox_state_code(&sb_ts.state) != 1 {
+    return Err(30025);
+  }
+  let n_retry = record_trial(&mut sb_ts, 200, 400, &"2026-12-04T23:32:31+09:00").map_err(|e| 30026)?;
+  if n_retry != 1 || sb_ts.attempts != 1 || sb_ts.elapsed_ms != 200 || sb_ts.output_bytes != 400 {
+    return Err(30027);
+  }
+  let ev_ts = destroy_sandbox(&mut sb_ts, &"agy/gemini", &"2026-12-04T23:32:32+09:00").map_err(|e| 30028)?;
+  let n_ts_logs = verify_ledger(&ev_ts).map_err(|e| 30029)?;
+  if n_ts_logs != 3 {
+    return Err(30030);
+  }
+
   return Ok(0);
 }
 

@@ -347,24 +347,24 @@ pub fn record_trial(sb: &mut Sandbox, delta_ms: Int, delta_bytes: Int, timestamp
   let next_ms = sb.elapsed_ms + delta_ms;
   let next_bytes = sb.output_bytes + delta_bytes;
   if next_attempts > sb.limits.max_attempts {
-    sb.state = SandboxState.StoppedByLimit;
     let _ = log_event(&mut sb, &timestamp, &actor, &"trial_abort", &hyp, &"deny", &"attempt limit exceeded; auto-stopped")?;
+    sb.state = SandboxState.StoppedByLimit;
     return Err(IsolationError.LimitExceededAttempts);
   }
   if next_ms > sb.limits.max_elapsed_ms {
-    sb.state = SandboxState.StoppedByLimit;
     let _ = log_event(&mut sb, &timestamp, &actor, &"trial_abort", &hyp, &"deny", &"elapsed time limit exceeded; auto-stopped")?;
+    sb.state = SandboxState.StoppedByLimit;
     return Err(IsolationError.LimitExceededTime);
   }
   if next_bytes > sb.limits.max_output_bytes {
-    sb.state = SandboxState.StoppedByLimit;
     let _ = log_event(&mut sb, &timestamp, &actor, &"trial_abort", &hyp, &"deny", &"output bytes limit exceeded; auto-stopped")?;
+    sb.state = SandboxState.StoppedByLimit;
     return Err(IsolationError.LimitExceededOutput);
   }
+  let _ = log_event(&mut sb, &timestamp, &actor, &"trial", &hyp, &"allow", &"trial within limits")?;
   sb.attempts = next_attempts;
   sb.elapsed_ms = next_ms;
   sb.output_bytes = next_bytes;
-  let _ = log_event(&mut sb, &timestamp, &actor, &"trial", &hyp, &"allow", &"trial within limits")?;
   return Ok(next_attempts);
 }
 
