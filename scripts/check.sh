@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
-# sigil-seer-preempt 段 1 の検査スクリプト（ローカルと CI で共通）。
+# sigil-seer-preempt 段 1・段 2 の検査スクリプト（ローカルと CI で共通）。
 #   1. SIGIL_COMMIT の検証
 #   2. Sigil 処理系の準備（SIGIL_BIN または SIGIL_SRC）
 #   3. sigil fmt --check と sigil check --root .
-#   4. 段 1 の試験（seertest/coretest.sigil）を評価器とネイティブ出力の両方で実行し 0 であることを確認
+#   4. 段 1・段 2 の試験（coretest.sigil・isolationtest.sigil）を評価器とネイティブ出力の両方で実行し 0 であることを確認
 set -euo pipefail
 
 cd "$(dirname "$0")/.."
@@ -45,7 +45,7 @@ ok "fmt（${#FILES[@]} ファイル）"
 (cd "$SIGIL_ROOT" && "$SIGIL" check --root . "${FILES[@]}" > "$TMP/check.log" 2>&1) || { cat "$TMP/check.log" >&2; fail "sigil check"; }
 ok "check（${#FILES[@]} ファイル）"
 
-# 4. 段 1 の試験（評価器とネイティブ）
+# 4. 段 1・段 2 の試験（評価器とネイティブ）
 expect_eq() {
   [[ "$2" == "$3" ]] || fail "$1: 実際 '$2'、期待 '$3'"
   ok "$1 = $3"
@@ -54,6 +54,8 @@ expect_eq() {
 if [[ "${CHECK_EVAL:-1}" == "1" ]]; then
   OUT=$(cd "$SIGIL_ROOT" && timeout 300 "$SIGIL" run --root . seertest/coretest.sigil run 2>&1) || fail "段 1 の試験（評価器）が異常終了またはタイムアウト: $OUT"
   expect_eq "段 1 の試験（評価器）" "$OUT" 0
+  OUT2=$(cd "$SIGIL_ROOT" && timeout 300 "$SIGIL" run --root . seertest/isolationtest.sigil run 2>&1) || fail "段 2 の試験（評価器）が異常終了またはタイムアウト: $OUT2"
+  expect_eq "段 2 の試験（評価器）" "$OUT2" 0
 fi
 
 NATIVE=${CHECK_NATIVE:-auto}
@@ -62,8 +64,11 @@ if [[ "$NATIVE" == "auto" ]]; then
 fi
 if [[ "$NATIVE" == "1" ]]; then
   EXE="$TMP/native_coretest"
-  (cd "$SIGIL_ROOT" && "$SIGIL" build --root . seertest/coretest.sigil run -o "$EXE" > "$TMP/build.log" 2>&1) || { cat "$TMP/build.log" >&2; fail "ネイティブ出力のビルド"; }
+  (cd "$SIGIL_ROOT" && "$SIGIL" build --root . seertest/coretest.sigil run -o "$EXE" > "$TMP/build.log" 2>&1) || { cat "$TMP/build.log" >&2; fail "段 1 ネイティブ出力のビルド"; }
   expect_eq "段 1 の試験（ネイティブ）" "$(timeout 300 "$EXE" 2>&1)" 0
+  EXE2="$TMP/native_isolationtest"
+  (cd "$SIGIL_ROOT" && "$SIGIL" build --root . seertest/isolationtest.sigil run -o "$EXE2" > "$TMP/build2.log" 2>&1) || { cat "$TMP/build2.log" >&2; fail "段 2 ネイティブ出力のビルド"; }
+  expect_eq "段 2 の試験（ネイティブ）" "$(timeout 300 "$EXE2" 2>&1)" 0
 else
   echo "note: ネイティブ出力の試験は省略した（Linux x86-64 と cc が要る）" >&2
 fi
