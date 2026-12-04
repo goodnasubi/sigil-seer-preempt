@@ -1,0 +1,199 @@
+// 追記専用の記録形式（ADR 0077 決定 3.2・決定 6 段 1）。入出力を持たない純粋な部品。
+//
+// JSON Lines（1 行 1 JSON オブジェクト、末尾改行 LF）で追記専用に記録する。
+// 各行は seq（1 から始まる厳密な連番）、timestamp、actor、action、target、outcome（allow/deny）、reason を持つ。
+// 既存の行は一切書き換えず、既存ログの整合性を確認したうえで末尾に seq = N + 1 を追記する。
+
+module seer.ledger
+  targets server
+  trust none
+
+use seer.jsonutil.append_bytes;
+use seer.jsonutil.append_json_string;
+use seer.jsonutil.append_nat;
+use seer.jsonutil.append_str;
+use seer.jsonutil.int_field;
+use seer.jsonutil.is_nonempty_single_line;
+use seer.jsonutil.keys_exactly;
+use seer.jsonutil.object_fields;
+use seer.jsonutil.parse_json;
+use seer.jsonutil.str_field;
+
+pub fn max_ledger_line_bytes() -> Int
+  intent "記録 1 行の最大バイト数（8 KiB）"
+  requires none
+  ensures result == 8192
+  effects none
+{
+  return 8192;
+}
+
+pub enum LedgerError {
+  InvalidRecord,
+  CorruptedLedger,
+  SequenceMismatch,
+}
+
+pub fn ledger_error_code(e: &LedgerError) -> Int
+  intent "追記専用記録エラーの番号（1〜3）"
+  requires none
+  ensures 1 <= result && result <= 3
+  effects none
+{
+  return match e {
+    LedgerError.InvalidRecord => 1,
+    LedgerError.CorruptedLedger => 2,
+    LedgerError.SequenceMismatch => 3,
+  };
+}
+
+pub struct AuditRecord {
+  timestamp: String,
+  actor: String,
+  action: String,
+  target: String,
+  outcome: String,
+  reason: String,
+}
+
+pub fn new_record(timestamp: String, actor: String, action: String, target: String, outcome: String, reason: String) -> AuditRecord
+  intent "追記専用記録のエントリを作る"
+  requires none
+  ensures none
+  effects none
+{
+  return AuditRecord { timestamp: timestamp, actor: actor, action: action, target: target, outcome: outcome, reason: reason };
+}
+
+fn is_valid_record(r: &AuditRecord) -> Bool
+  intent "記録エントリの必須項目がすべて妥当か"
+  requires none
+  ensures none
+  effects none
+{
+  if !is_nonempty_single_line(&r.timestamp, 64) {
+    return false;
+  }
+  if !is_nonempty_single_line(&r.actor, 128) {
+    return false;
+  }
+  if !is_nonempty_single_line(&r.action, 64) {
+    return false;
+  }
+  if !is_nonempty_single_line(&r.target, 256) {
+    return false;
+  }
+  if r.outcome != "allow" && r.outcome != "deny" {
+    return false;
+  }
+  if !is_nonempty_single_line(&r.reason, 512) {
+    return false;
+  }
+  return true;
+}
+
+fn validate_line(line: &Bytes, expected_seq: Int) -> Result<Int, LedgerError>
+  intent "記録の 1 行を検証し、連番と必須項目が正しいか確かめる"
+  requires expected_seq >= 1
+  ensures none
+  effects none
+{
+  let v = parse_json(&line, max_ledger_line_bytes()).map_err(|e| LedgerError.CorruptedLedger)?;
+  let fields = object_fields(&v, v.root()).ok_or(LedgerError.CorruptedLedger)?;
+  if !keys_exactly(&fields, &"seq,timestamp,actor,action,target,outcome,reason") {
+    return Err(LedgerError.CorruptedLedger);
+  }
+  let seq = int_field(&v, &fields, &"seq").ok_or(LedgerError.CorruptedLedger)?;
+  if seq != expected_seq {
+    return Err(LedgerError.SequenceMismatch);
+  }
+  let ts = str_field(&v, &fields, &"timestamp").ok_or(LedgerError.CorruptedLedger)?;
+  let actor = str_field(&v, &fields, &"actor").ok_or(LedgerError.CorruptedLedger)?;
+  let action = str_field(&v, &fields, &"action").ok_or(LedgerError.CorruptedLedger)?;
+  let target = str_field(&v, &fields, &"target").ok_or(LedgerError.CorruptedLedger)?;
+  let outcome = str_field(&v, &fields, &"outcome").ok_or(LedgerError.CorruptedLedger)?;
+  let reason = str_field(&v, &fields, &"reason").ok_or(LedgerError.CorruptedLedger)?;
+  let rec = AuditRecord { timestamp: ts, actor: actor, action: action, target: target, outcome: outcome, reason: reason };
+  if !is_valid_record(&rec) {
+    return Err(LedgerError.CorruptedLedger);
+  }
+  return Ok(seq);
+}
+
+pub fn verify_ledger(log: &Bytes) -> Result<Int, LedgerError>
+  intent "追記専用記録の全体を検証し、記録件数を返す"
+  requires none
+  ensures none
+  effects none
+{
+  let n = log.byte_len();
+  if n == 0 {
+    return Ok(0);
+  }
+  let mut i = 0;
+  let mut line = Bytes.new();
+  let mut count = 0;
+  while i < n {
+    let c = log.get(i).unwrap_or(0);
+    if c == 10 {
+      if line.byte_len() == 0 {
+        return Err(LedgerError.CorruptedLedger);
+      }
+      count = count + 1;
+      let _ = validate_line(&line, count)?;
+      line = Bytes.new();
+    } else {
+      line.push(c);
+    }
+    i = i + 1;
+  }
+  if line.byte_len() != 0 {
+    return Err(LedgerError.CorruptedLedger);
+  }
+  return Ok(count);
+}
+
+pub fn encode_record_line(seq: Int, r: &AuditRecord) -> Result<Bytes, LedgerError>
+  intent "記録 1 件を JSON Lines の 1 行（末尾 LF）へ整形する"
+  requires seq >= 1
+  ensures none
+  effects none
+{
+  if !is_valid_record(&r) {
+    return Err(LedgerError.InvalidRecord);
+  }
+  let mut out = Bytes.new();
+  let _ = append_str(&mut out, &"{\"seq\":");
+  let _ = append_nat(&mut out, seq);
+  let _ = append_str(&mut out, &",\"timestamp\":");
+  let _ = append_json_string(&mut out, &r.timestamp);
+  let _ = append_str(&mut out, &",\"actor\":");
+  let _ = append_json_string(&mut out, &r.actor);
+  let _ = append_str(&mut out, &",\"action\":");
+  let _ = append_json_string(&mut out, &r.action);
+  let _ = append_str(&mut out, &",\"target\":");
+  let _ = append_json_string(&mut out, &r.target);
+  let _ = append_str(&mut out, &",\"outcome\":");
+  let _ = append_json_string(&mut out, &r.outcome);
+  let _ = append_str(&mut out, &",\"reason\":");
+  let _ = append_json_string(&mut out, &r.reason);
+  let _ = append_str(&mut out, &"}\n");
+  if out.byte_len() > max_ledger_line_bytes() {
+    return Err(LedgerError.InvalidRecord);
+  }
+  return Ok(out);
+}
+
+pub fn append_record(existing: &Bytes, r: &AuditRecord) -> Result<Bytes, LedgerError>
+  intent "既存ログの整合性を検証したうえで、末尾に次連番の 1 行を追記したログを返す"
+  requires none
+  ensures none
+  effects none
+{
+  let count = verify_ledger(&existing)?;
+  let line = encode_record_line(count + 1, &r)?;
+  let mut out = Bytes.new();
+  let _ = append_bytes(&mut out, &existing);
+  let _ = append_bytes(&mut out, &line);
+  return Ok(out);
+}
