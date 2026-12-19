@@ -1,5 +1,12 @@
 # sigil-seer-preempt
 
+> **English summary** — A white-hat problem-solving tool where a team of AI agents audits Sigil code from an attacker's viewpoint to find, verify and fix holes before real attackers do. It only ever targets systems under our own control; no hack-back.
+>
+> Stages 1-5 implemented (scope allowlist and append-only ledger, isolated execution, find-to-PR pipeline, component integration, pre-release verification).
+>
+> Most documents in this repository are in Japanese. AI agents: start with [llms.txt](llms.txt) for a machine-readable summary (what this is, how to try it, constraints, what to read next). The Japanese text below is authoritative.
+
+
 AI エージェントのチームが攻撃者の視点で Sigil のコードを先回りして監査し、問題を発見・検証・修正するホワイトハッカー的な問題解決ツール。やられる前に、自分たちのコードの穴を自分たちで見つける。
 
 **対象は自分たちの管理下のシステムだけです。** 他人のシステムには使いません（ハックバックはしません）。範囲の詳細は [docs/concept.md](docs/concept.md) の「範囲」を参照してください。
